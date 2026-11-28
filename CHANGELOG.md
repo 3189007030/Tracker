@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.7 — Fix GitHub SVG path for Tracker Observatory
+
+- Fix GitHub SVG path for Tracker Observatory.
+
+See the [1.3.7 validation ledger](docs/releases/1.3.7.md).
+
 ## 1.3.6 — indexed IP search and service headroom
 
 - Preserve per-family latest-announce IP-search results with an expression index and indexed top-1 lookups instead of sorting the entire recent observation window for each search.
