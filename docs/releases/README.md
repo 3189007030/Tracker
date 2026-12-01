@@ -4,6 +4,7 @@ This table summarizes each version's ledger and deployment evidence. Status term
 
 | Version | Status | Promoted (UTC) | Built commit(s) | Tag → commit | Ledger | Notes |
 |---|---|---|---|---|---|---|
+| 1.3.8 | candidate | Not promoted | Candidate commit pending | No tag | [1.3.8](1.3.8.md) | Small-swarm inline IDs and expiry-index allocation reduction; capacity comparison and Linux gates pending. |
 | 1.0.0 | superseded | 2026-11-10 19:26:34Z; 2026-11-11 03:41:05Z (web guide only) | `a828e425` (binaries; ledger names source `0bc0ef76`); `69bed920` (web-only correction) | None recorded | [1.0.0](1.0.0.md) | 118 tests recorded. Four full binary hashes not recorded. |
 | 1.0.1 | superseded | 2026-11-11 06:06:33Z | `09e8dd1` | None recorded | [1.0.1](1.0.1.md) | 116 tests passed. Four full binary hashes not recorded. |
 | 1.0.2 | superseded | 2026-11-11 09:48:09Z | `e39cdf5` | None recorded | [1.0.2](1.0.2.md) | 117 offline tests passed. Four full binary hashes not recorded. This patch release removed public APIs and tables; current version semantics classify structural/schema changes as minor. |

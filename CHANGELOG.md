@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.8 — reduce memory overhead for small swarms (candidate)
+
+- Store peer slab IDs inline for swarms with up to four peers and avoid a per-swarm expiry index until a swarm reaches five peers. Large swarms retain indexed expiry lookup; the shard-wide expiry wheel and existing admission estimates are unchanged.
+- Report sampled state-benchmark admission p95/p99 at microsecond precision while retaining the existing millisecond fields.
+- This is a source candidate. Capacity improvement, Linux gates, promotion and deployment remain unverified.
+
+See the [1.3.8 validation ledger](docs/releases/1.3.8.md).
+
 ## 1.3.7 — Fix GitHub SVG path for Tracker Observatory
 
 - Fix GitHub SVG path for Tracker Observatory.

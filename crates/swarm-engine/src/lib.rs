@@ -18,6 +18,7 @@ use serde::Serialize;
 
 const SHARDS: usize = 64;
 const MAX_RESPONSE_PEERS: usize = 100;
+const INLINE_SWARM_PEERS: usize = 4;
 // Conservative admission accounting, including estimated index/allocator cost.
 const PEER_BYTES: usize = 512;
 const SWARM_BYTES: usize = 640;
@@ -148,6 +149,124 @@ struct Peer {
     swarm_timer_pos: usize,
 }
 
+/// Avoid a heap allocation for the overwhelmingly common one-to-four peer
+/// swarms. Larger swarms promote to a vector and demote below the low-water
+/// mark so a four/five peer swarm can churn without repeated reallocations.
+enum PeerIds {
+    Inline {
+        len: u8,
+        ids: [usize; INLINE_SWARM_PEERS],
+    },
+    Heap(Vec<usize>),
+}
+
+impl Default for PeerIds {
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            ids: [0; INLINE_SWARM_PEERS],
+        }
+    }
+}
+
+impl PeerIds {
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len as usize,
+            Self::Heap(ids) => ids.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[cfg(test)]
+    fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Inline { .. } => INLINE_SWARM_PEERS,
+            Self::Heap(ids) => ids.capacity(),
+        }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { len, ids } => &ids[..*len as usize],
+            Self::Heap(ids) => ids,
+        }
+    }
+
+    fn push(&mut self, id: usize) {
+        match self {
+            Self::Inline { len, ids } if (*len as usize) < INLINE_SWARM_PEERS => {
+                ids[*len as usize] = id;
+                *len += 1;
+            }
+            Self::Heap(ids) => ids.push(id),
+            Self::Inline { .. } => {
+                let old = std::mem::take(self);
+                let Self::Inline { len, ids } = old else {
+                    unreachable!();
+                };
+                let mut heap = Vec::with_capacity(INLINE_SWARM_PEERS * 2);
+                heap.extend_from_slice(&ids[..len as usize]);
+                heap.push(id);
+                *self = Self::Heap(heap);
+            }
+        }
+    }
+
+    fn swap_remove(&mut self, index: usize) {
+        match self {
+            Self::Inline { len, ids } => {
+                let old_len = *len as usize;
+                ids[index] = ids[old_len - 1];
+                *len -= 1;
+            }
+            Self::Heap(ids) => {
+                ids.swap_remove(index);
+            }
+        }
+    }
+
+    fn needs_compaction(&self) -> bool {
+        matches!(self, Self::Heap(ids) if ids.len() <= ENDPOINT_INDEX_DEMOTE_AT || ids.capacity() > ids.len().saturating_mul(4))
+    }
+
+    fn compact(&mut self) {
+        let should_inline =
+            matches!(self, Self::Heap(ids) if ids.len() <= ENDPOINT_INDEX_DEMOTE_AT);
+        if should_inline {
+            let Self::Heap(ids) = std::mem::take(self) else {
+                unreachable!();
+            };
+            let mut inline = Self::default();
+            for id in ids {
+                inline.push(id);
+            }
+            *self = inline;
+            return;
+        }
+        if let Self::Heap(ids) = self
+            && ids.capacity() > ids.len().saturating_mul(4)
+        {
+            *ids = ids.to_vec();
+        }
+    }
+}
+
+impl std::ops::Deref for PeerIds {
+    type Target = [usize];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
 struct EndpointIndex {
     endpoints: HashMap<SocketAddr, usize>,
     // HashMap::capacity() can fall after removals because of tombstones even
@@ -177,9 +296,11 @@ impl EndpointIndex {
 
 #[derive(Default)]
 struct Swarm {
-    ids: Vec<usize>,
+    ids: PeerIds,
     endpoint_index: Option<EndpointIndex>,
-    timers: BTreeMap<u64, Vec<usize>>,
+    // Tiny swarms scan their at-most-four inline peer IDs when expiring.
+    // Larger swarms promote to an indexed deadline map for bounded lookup.
+    timers: Option<BTreeMap<u64, Vec<usize>>>,
     v4: usize,
     v6: usize,
     seeders: u32,
@@ -192,10 +313,47 @@ impl Swarm {
             Some(index) => index.endpoints.get(endpoint).copied(),
             None => self
                 .ids
+                .as_slice()
                 .iter()
                 .copied()
                 .find(|&id| peers[id].as_ref().expect("live peer").endpoint == *endpoint),
         }
+    }
+
+    fn promote_timers(&mut self, peers: &mut [Option<Peer>]) {
+        if self.timers.is_some() {
+            return;
+        }
+        let mut timers = BTreeMap::<u64, Vec<usize>>::new();
+        for &id in self.ids.as_slice() {
+            let deadline = peers[id].as_ref().expect("live swarm peer").deadline;
+            let bucket = timers.entry(deadline).or_default();
+            let position = bucket.len();
+            bucket.push(id);
+            peers[id].as_mut().expect("live swarm peer").swarm_timer_pos = position;
+        }
+        self.timers = Some(timers);
+    }
+
+    fn due_peer(&self, peers: &[Option<Peer>], now: u64) -> Option<usize> {
+        if let Some(timers) = &self.timers {
+            let (&deadline, bucket) = timers.first_key_value()?;
+            return (deadline <= now).then(|| *bucket.last().expect("nonempty timer bucket"));
+        }
+        self.ids
+            .iter()
+            .copied()
+            .find(|&id| peers[id].as_ref().expect("live swarm peer").deadline <= now)
+    }
+
+    fn first_deadline(&self, peers: &[Option<Peer>]) -> Option<u64> {
+        if let Some(timers) = &self.timers {
+            return timers.first_key_value().map(|(&deadline, _)| deadline);
+        }
+        self.ids
+            .iter()
+            .map(|&id| peers[id].as_ref().expect("live swarm peer").deadline)
+            .min()
     }
 }
 
@@ -250,7 +408,7 @@ impl Shard {
             return;
         }
         let threshold = len.saturating_mul(4);
-        let compact_ids = swarm.ids.capacity() > threshold;
+        let compact_ids = swarm.ids.capacity() > threshold || swarm.ids.needs_compaction();
         let compact_endpoints = swarm
             .endpoint_index
             .as_ref()
@@ -262,11 +420,10 @@ impl Shard {
         // At the low-water mark the copied live set is at most one quarter
         // of the old capacity. Both old and new buffers coexist temporarily;
         // accounting is deliberately left conservative until the shard empties.
-        let ids = compact_ids.then(|| swarm.ids.to_vec());
         let endpoints = compact_endpoints.then(|| EndpointIndex::from_ids(&swarm.ids, &self.peers));
         let swarm = self.swarms.get_mut(hash).expect("live swarm");
-        if let Some(ids) = ids {
-            swarm.ids = ids;
+        if compact_ids {
+            swarm.ids.compact();
         }
         if let Some(endpoints) = endpoints {
             swarm.endpoint_index = Some(endpoints);
@@ -293,25 +450,23 @@ impl Shard {
         if empty {
             self.wheel.remove(&deadline);
         }
-        let (moved, empty) = {
-            let timers = &mut self.swarms.get_mut(&hash).expect("live swarm").timers;
-            let bucket = timers.get_mut(&deadline).expect("swarm timer exists");
-            bucket.swap_remove(swarm_pos);
-            compact_timer_bucket(bucket);
-            (bucket.get(swarm_pos).copied(), bucket.is_empty())
-        };
-        if let Some(moved) = moved {
-            self.peers[moved]
-                .as_mut()
-                .expect("live peer")
-                .swarm_timer_pos = swarm_pos;
-        }
-        if empty {
-            self.swarms
-                .get_mut(&hash)
-                .expect("live swarm")
-                .timers
-                .remove(&deadline);
+        let swarm = self.swarms.get_mut(&hash).expect("live swarm");
+        if let Some(timers) = &mut swarm.timers {
+            let (moved, empty) = {
+                let bucket = timers.get_mut(&deadline).expect("swarm timer exists");
+                bucket.swap_remove(swarm_pos);
+                compact_timer_bucket(bucket);
+                (bucket.get(swarm_pos).copied(), bucket.is_empty())
+            };
+            if let Some(moved) = moved {
+                self.peers[moved]
+                    .as_mut()
+                    .expect("live peer")
+                    .swarm_timer_pos = swarm_pos;
+            }
+            if empty {
+                timers.remove(&deadline);
+            }
         }
     }
 
@@ -323,16 +478,12 @@ impl Shard {
         peer.deadline = deadline;
         peer.wheel_pos = pos;
         let hash = peer.hash;
-        let bucket = self
-            .swarms
-            .get_mut(&hash)
-            .expect("live swarm")
-            .timers
-            .entry(deadline)
-            .or_default();
-        let swarm_pos = bucket.len();
-        bucket.push(id);
-        self.peers[id].as_mut().expect("live peer").swarm_timer_pos = swarm_pos;
+        if let Some(timers) = &mut self.swarms.get_mut(&hash).expect("live swarm").timers {
+            let bucket = timers.entry(deadline).or_default();
+            let swarm_pos = bucket.len();
+            bucket.push(id);
+            self.peers[id].as_mut().expect("live peer").swarm_timer_pos = swarm_pos;
+        }
     }
 
     // Only called on the boundary between <=3 and >=4 members; at most four
@@ -345,7 +496,7 @@ impl Shard {
             return;
         }
         let rare = swarm.ids.len() <= 3;
-        let ids = swarm.ids.clone();
+        let ids = swarm.ids.as_slice().to_vec();
         for id in ids {
             let p = self.peers[id].as_ref().expect("live peer");
             let ttl = if p.seed && rare {
@@ -399,6 +550,11 @@ impl Shard {
             self.swarms.remove(&peer.hash);
             counts.swarms.fetch_sub(1, Ordering::AcqRel);
         } else {
+            let swarm = self.swarms.get_mut(&peer.hash).expect("live swarm");
+            if size <= ENDPOINT_INDEX_DEMOTE_AT {
+                swarm.timers = None;
+            }
+            swarm.ids.compact();
             if size <= 3 {
                 self.adjust_small(&peer.hash, now, cfg);
             }
@@ -459,13 +615,9 @@ impl Shard {
             let Some(swarm) = self.swarms.get(hash) else {
                 return (true, used);
             };
-            let Some((&deadline, bucket)) = swarm.timers.first_key_value() else {
+            let Some(id) = swarm.due_peer(&self.peers, now) else {
                 return (true, used);
             };
-            if deadline > now {
-                return (true, used);
-            }
-            let id = *bucket.last().expect("nonempty swarm timer bucket");
             self.remove(id, now, cfg, counts);
             counts.expired.fetch_add(1, Ordering::Relaxed);
             used += 1;
@@ -473,8 +625,8 @@ impl Shard {
         let complete = self
             .swarms
             .get(hash)
-            .and_then(|s| s.timers.first_key_value())
-            .is_none_or(|(deadline, _)| *deadline > now);
+            .and_then(|swarm| swarm.first_deadline(&self.peers))
+            .is_none_or(|deadline| deadline > now);
         (complete, used)
     }
 }
@@ -729,7 +881,15 @@ impl SwarmEngine {
             } else {
                 self.cfg.normal_ttl_secs
             };
-            shard.schedule(id, now.saturating_add(ttl));
+            let deadline = now.saturating_add(ttl);
+            shard.schedule(id, deadline);
+            if shard.swarms[&req.info_hash].ids.len() == ENDPOINT_INDEX_PROMOTE_AT {
+                let Shard { swarms, peers, .. } = &mut *shard;
+                swarms
+                    .get_mut(&req.info_hash)
+                    .expect("live swarm")
+                    .promote_timers(peers);
+            }
             if pos == 3 {
                 shard.adjust_small(&req.info_hash, now, &self.cfg);
             }
@@ -1035,13 +1195,22 @@ mod tests {
             }
         }
         for (hash, swarm) in &shard.swarms {
-            for (deadline, bucket) in &swarm.timers {
-                for (position, id) in bucket.iter().enumerate() {
-                    let peer = shard.peers[*id].as_ref().expect("live swarm timer peer");
-                    assert_eq!(&peer.hash, hash);
-                    assert_eq!(peer.deadline, *deadline);
-                    assert_eq!(peer.swarm_timer_pos, position);
+            if let Some(timers) = &swarm.timers {
+                let mut indexed = 0;
+                for (deadline, bucket) in timers {
+                    for (position, id) in bucket.iter().enumerate() {
+                        let peer = shard.peers[*id].as_ref().expect("live swarm timer peer");
+                        assert_eq!(&peer.hash, hash);
+                        assert_eq!(peer.deadline, *deadline);
+                        assert_eq!(peer.swarm_timer_pos, position);
+                        indexed += 1;
+                    }
                 }
+                assert_eq!(indexed, swarm.ids.len(), "all live peers remain indexed");
+            } else {
+                // Freshly grown four-peer swarms have not promoted yet; a
+                // previously indexed swarm retains its index down to three.
+                assert!(swarm.ids.len() <= INLINE_SWARM_PEERS);
             }
         }
     }
@@ -1062,12 +1231,10 @@ mod tests {
             engine.announce(request, 10).unwrap();
         }
         let shard_id = engine.shard(&hash);
-        let (wheel_before, swarm_before) = {
+        let wheel_before = {
             let shard = lock(&engine.shards[shard_id]);
-            (
-                shard.wheel[&110].clone(),
-                shard.swarms[&hash].timers[&110].clone(),
-            )
+            assert!(shard.swarms[&hash].timers.is_none());
+            shard.wheel[&110].clone()
         };
         for _ in 0..100 {
             engine.announce(&first, 10).unwrap();
@@ -1075,7 +1242,7 @@ mod tests {
         {
             let shard = lock(&engine.shards[shard_id]);
             assert_eq!(shard.wheel[&110], wheel_before);
-            assert_eq!(shard.swarms[&hash].timers[&110], swarm_before);
+            assert!(shard.swarms[&hash].timers.is_none());
             assert_timer_positions(&shard);
         }
         first.left = 0;
@@ -1152,9 +1319,8 @@ mod tests {
             assert_eq!(global_bucket.len(), SWARMS);
             assert!(global_bucket.capacity() <= global_bucket.len() * 4);
             for hash in &hashes {
-                let bucket = &shard.swarms[hash].timers[&3600];
-                assert_eq!(bucket.len(), 1);
-                assert!(bucket.capacity() <= 4);
+                assert!(shard.swarms[hash].timers.is_none());
+                assert!(shard.swarms[hash].ids.is_inline());
             }
             assert_timer_positions(&shard);
         }
@@ -1199,10 +1365,11 @@ mod tests {
         {
             let shard = lock(&engine.shards[engine.shard(&hash)]);
             let swarm = &shard.swarms[&hash];
-            assert_eq!(swarm.timers.len(), DEADLINES);
+            let timers = swarm.timers.as_ref().expect("large swarm timer index");
+            assert_eq!(timers.len(), DEADLINES);
             for group in 0..DEADLINES {
                 let deadline = 3600 + group as u64;
-                let local = &swarm.timers[&deadline];
+                let local = &timers[&deadline];
                 let global = &shard.wheel[&deadline];
                 assert_eq!(local.len(), 1);
                 assert_eq!(global.len(), 1);
@@ -1261,6 +1428,10 @@ mod tests {
         check(4, false);
         engine.announce(&peers[4], 100).unwrap();
         check(5, true);
+        {
+            let shard = lock(&engine.shards[engine.shard(&hash)]);
+            assert!(shard.swarms[&hash].timers.is_some());
+        }
         assert_eq!(
             engine.announce(&request_for(hash, 20_000, false), 101),
             Err(EngineError::SwarmPeerCapacity)
@@ -1270,6 +1441,10 @@ mod tests {
             stopped.event = AnnounceEvent::Stopped;
             engine.announce(&stopped, 101).unwrap();
             check(n, n == 4);
+        }
+        {
+            let shard = lock(&engine.shards[engine.shard(&hash)]);
+            assert!(shard.swarms[&hash].timers.is_none());
         }
 
         let mut refresh = peers[0].clone();
@@ -1285,6 +1460,159 @@ mod tests {
             (stats.peers, stats.swarms, stats.estimated_bytes),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn demoted_small_swarm_scans_mixed_deadlines_after_timer_index_removal() {
+        let engine = SwarmEngine::new(EngineConfig {
+            allow_private_ips: true,
+            normal_ttl_secs: 1_000,
+            cold_seed_ttl_secs: 2_000,
+            ..EngineConfig::default()
+        });
+        let hash = [52; 20];
+        let peers: [AnnounceRequest; 5] =
+            std::array::from_fn(|n| request_for(hash, 11_000 + n as u16, false));
+
+        for peer in &peers {
+            engine.announce(peer, 0).unwrap();
+        }
+        {
+            let shard = lock(&engine.shards[engine.shard(&hash)]);
+            assert!(shard.swarms[&hash].timers.is_some());
+            assert_timer_positions(&shard);
+        }
+
+        // Leave four peers in the indexed representation, then cross the
+        // demotion watermark. Refreshing one survivor gives the inline scan
+        // three distinct deadlines to choose from.
+        for peer in [&peers[4], &peers[3]] {
+            let mut stopped = peer.clone();
+            stopped.event = AnnounceEvent::Stopped;
+            engine.announce(&stopped, 10).unwrap();
+        }
+        engine.announce(&peers[0], 50).unwrap();
+        {
+            let shard = lock(&engine.shards[engine.shard(&hash)]);
+            let swarm = &shard.swarms[&hash];
+            assert_eq!(swarm.ids.len(), 3);
+            assert!(swarm.ids.is_inline());
+            assert!(swarm.timers.is_none());
+            assert_timer_positions(&shard);
+        }
+
+        let shard_id = engine.shard(&hash);
+        {
+            let mut shard = lock(&engine.shards[shard_id]);
+            let (complete, removed) =
+                shard.expire_swarm(&hash, 1_000, 2, &engine.cfg, &engine.counts);
+            assert!(complete);
+            assert_eq!(removed, 2);
+            assert_eq!(shard.swarms[&hash].ids.len(), 1);
+            assert_eq!(
+                shard.swarms[&hash].first_deadline(&shard.peers),
+                Some(1_050)
+            );
+            assert_timer_positions(&shard);
+        }
+        assert_eq!(engine.stats().peers, 1);
+
+        {
+            let mut shard = lock(&engine.shards[shard_id]);
+            let (complete, removed) =
+                shard.expire_swarm(&hash, 1_050, 2, &engine.cfg, &engine.counts);
+            assert!(complete);
+            assert_eq!(removed, 1);
+            assert!(!shard.swarms.contains_key(&hash));
+            assert_timer_positions(&shard);
+        }
+        let stats = engine.stats();
+        assert_eq!(
+            (stats.peers, stats.swarms, stats.estimated_bytes),
+            (0, 0, 0)
+        );
+        assert_eq!(stats.expired, 3);
+    }
+
+    #[test]
+    fn seed_ttl_changes_at_four_peer_boundary_without_resurrecting_due_seed() {
+        let engine = SwarmEngine::new(EngineConfig {
+            allow_private_ips: true,
+            normal_ttl_secs: 1_000,
+            cold_seed_ttl_secs: 2_000,
+            ..EngineConfig::default()
+        });
+        let hash = [53; 20];
+        let seed = request_for(hash, 12_001, true);
+        let peers: [AnnounceRequest; 4] =
+            std::array::from_fn(|n| request_for(hash, 12_002 + n as u16, false));
+        engine.announce(&seed, 0).unwrap();
+        engine.announce(&peers[0], 10).unwrap();
+        engine.announce(&peers[1], 20).unwrap();
+        {
+            let shard = lock(&engine.shards[engine.shard(&hash)]);
+            let id = shard
+                .existing_id(&hash, &SocketAddr::new(seed.ip, seed.port))
+                .unwrap();
+            assert_eq!(shard.peers[id].as_ref().unwrap().deadline, 2_000);
+        }
+        // At three peers, the seed is rare and keeps its cold deadline. The
+        // fourth registration makes it regular and shortens that deadline.
+        engine.announce(&peers[2], 200).unwrap();
+        {
+            let shard = lock(&engine.shards[engine.shard(&hash)]);
+            let id = shard
+                .existing_id(&hash, &SocketAddr::new(seed.ip, seed.port))
+                .unwrap();
+            assert_eq!(shard.peers[id].as_ref().unwrap().deadline, 1_000);
+            assert!(shard.swarms[&hash].timers.is_none());
+            assert_timer_positions(&shard);
+        }
+        engine.announce(&peers[3], 300).unwrap();
+        {
+            let shard = lock(&engine.shards[engine.shard(&hash)]);
+            assert!(shard.swarms[&hash].timers.is_some());
+            assert_timer_positions(&shard);
+        }
+
+        // A maintenance budget can leave an already-due seed in a live swarm.
+        // Removing two peers crosses the 4-to-3 boundary; the cold
+        // TTL must not revive the seed.
+        let shard_id = engine.shard(&hash);
+        {
+            let mut shard = lock(&engine.shards[shard_id]);
+            let first = shard
+                .existing_id(&hash, &SocketAddr::new(peers[0].ip, peers[0].port))
+                .unwrap();
+            shard.remove(first, 1_050, &engine.cfg, &engine.counts);
+            let second = shard
+                .existing_id(&hash, &SocketAddr::new(peers[1].ip, peers[1].port))
+                .unwrap();
+            shard.remove(second, 1_050, &engine.cfg, &engine.counts);
+            let swarm = &shard.swarms[&hash];
+            assert_eq!(swarm.ids.len(), 3);
+            assert!(swarm.timers.is_none());
+            let seed_id = shard
+                .existing_id(&hash, &SocketAddr::new(seed.ip, seed.port))
+                .unwrap();
+            assert_eq!(shard.peers[seed_id].as_ref().unwrap().deadline, 1_000);
+            assert_eq!(swarm.first_deadline(&shard.peers), Some(1_000));
+            assert_timer_positions(&shard);
+
+            let (complete, removed) =
+                shard.expire_swarm(&hash, 1_050, 1, &engine.cfg, &engine.counts);
+            assert!(complete);
+            assert_eq!(removed, 1);
+            assert!(
+                shard
+                    .existing_id(&hash, &SocketAddr::new(seed.ip, seed.port))
+                    .is_none()
+            );
+            assert_eq!(shard.swarms[&hash].ids.len(), 2);
+            assert_timer_positions(&shard);
+        }
+        assert_eq!(engine.stats().peers, 2);
+        assert_eq!(engine.stats().expired, 1);
     }
 
     #[test]
@@ -1320,7 +1648,7 @@ mod tests {
             let shard = lock(&engine.shards[target]);
             let swarm = shard.swarms.get(hash).expect("anchor retained");
             assert_eq!(swarm.ids.len(), 1);
-            assert!(swarm.ids.capacity() <= 4);
+            assert!(swarm.ids.is_inline());
             assert!(swarm.endpoint_index.is_none());
         }
 
@@ -1406,14 +1734,15 @@ mod tests {
             let index = swarm.endpoint_index.as_ref().expect("indexed swarm");
             assert_eq!(swarm.ids.len(), WORKERS);
             assert_eq!(index.endpoints.len(), WORKERS);
-            assert_eq!(swarm.timers.len(), WORKERS);
+            let timers = swarm.timers.as_ref().expect("large swarm timer index");
+            assert_eq!(timers.len(), WORKERS);
             assert!(swarm.ids.capacity() <= WORKERS * 4);
             assert!(index.capacity_high_water <= WORKERS * 4);
             for (position, id) in swarm.ids.iter().enumerate() {
                 let peer = shard.peers[*id].as_ref().unwrap();
                 assert_eq!(peer.swarm_pos, position);
                 assert_eq!(index.endpoints.get(&peer.endpoint), Some(id));
-                assert_eq!(swarm.timers[&peer.deadline][peer.swarm_timer_pos], *id);
+                assert_eq!(timers[&peer.deadline][peer.swarm_timer_pos], *id);
                 assert_eq!(shard.wheel[&peer.deadline][peer.wheel_pos], *id);
             }
         }

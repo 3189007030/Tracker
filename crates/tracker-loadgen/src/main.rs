@@ -1692,6 +1692,8 @@ struct StateBenchReport {
     sampled_p95_ms_upper_bound: Option<u64>,
     sampled_p99_ms_upper_bound: Option<u64>,
     histogram_note: &'static str,
+    sampled_p95_micros: Option<u64>,
+    sampled_p99_micros: Option<u64>,
     engine_stats_before_cleanup: swarm_engine::EngineStats,
     rss_before_cleanup_kib: Option<u64>,
     peak_rss_kib: Option<u64>,
@@ -1724,7 +1726,7 @@ fn state_bench_data(args: &Args) -> Result<StateBenchReport> {
     };
     let engine = SwarmEngine::new(config);
     let seed = rand::random::<[u8; 16]>();
-    let h = Histogram::default();
+    let mut announce_samples_micros = Vec::with_capacity(args.state_count.div_ceil(100));
     let started = std::time::Instant::now();
     let mut accepted = 0_usize;
     let mut stop_reason = None;
@@ -1779,7 +1781,7 @@ fn state_bench_data(args: &Args) -> Result<StateBenchReport> {
             }
         }
         if let Some(sample) = sample_start {
-            h.record(sample.elapsed().as_millis() as u64);
+            announce_samples_micros.push(sample.elapsed().as_micros().min(u64::MAX as u128) as u64);
         }
         if (index + 1).is_multiple_of(1000)
             && let Some(rss) = process_rss_kib("VmRSS:")
@@ -1859,9 +1861,13 @@ fn state_bench_data(args: &Args) -> Result<StateBenchReport> {
         elapsed_seconds: elapsed,
         in_process_admissions_per_second: accepted as f64 / elapsed,
         sample_every_n_admissions: 100,
-        sampled_p95_ms_upper_bound: h.percentile_ms(95, 100),
-        sampled_p99_ms_upper_bound: h.percentile_ms(99, 100),
-        histogram_note: "1 ms buckets; 60000 means >= 60 s",
+        sampled_p95_ms_upper_bound: sample_percentile(&announce_samples_micros, 95)
+            .map(|sample| sample.div_ceil(1_000)),
+        sampled_p99_ms_upper_bound: sample_percentile(&announce_samples_micros, 99)
+            .map(|sample| sample.div_ceil(1_000)),
+        histogram_note: "nearest-rank over every 100th in-process admission; rounded up to milliseconds; not network latency",
+        sampled_p95_micros: sample_percentile(&announce_samples_micros, 95),
+        sampled_p99_micros: sample_percentile(&announce_samples_micros, 99),
         engine_stats_before_cleanup: at_capacity,
         rss_before_cleanup_kib: resident_before_cleanup,
         peak_rss_kib: peak_resident,
@@ -1876,6 +1882,16 @@ fn state_bench_data(args: &Args) -> Result<StateBenchReport> {
         max_maintenance_us,
         engine_stats_after_cleanup: engine.stats(),
     })
+}
+
+fn sample_percentile(samples: &[u64], percentile: usize) -> Option<u64> {
+    if samples.is_empty() || percentile == 0 || percentile > 100 {
+        return None;
+    }
+    let mut ordered = samples.to_vec();
+    ordered.sort_unstable();
+    let index = ordered.len().saturating_mul(percentile).div_ceil(100) - 1;
+    ordered.get(index).copied()
 }
 
 // The count is cumulative admissions, not simultaneously resident peers. Each
@@ -2088,6 +2104,16 @@ mod tests {
     use super::*;
     use clap::Parser;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn sampled_state_percentiles_are_nearest_rank_and_bounded() {
+        assert_eq!(sample_percentile(&[], 95), None);
+        assert_eq!(sample_percentile(&[30, 10, 20], 50), Some(20));
+        assert_eq!(sample_percentile(&[30, 10, 20], 95), Some(30));
+        assert_eq!(sample_percentile(&[30, 10, 20], 100), Some(30));
+        assert_eq!(sample_percentile(&[30, 10, 20], 0), None);
+        assert_eq!(sample_percentile(&[30, 10, 20], 101), None);
+    }
 
     #[test]
     fn larger_udp_pressure_window_remains_bounded_and_explicit() {
