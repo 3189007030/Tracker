@@ -20,7 +20,7 @@ const SHARDS: usize = 64;
 const MAX_RESPONSE_PEERS: usize = 100;
 const INLINE_SWARM_PEERS: usize = 4;
 // Conservative admission accounting, including estimated index/allocator cost.
-const PEER_BYTES: usize = 450;
+const PEER_BYTES: usize = 512;
 const SWARM_BYTES: usize = 400;
 const INLINE_EXPIRY_BUDGET: usize = 128;
 // Keep a gap between promotion and demotion so a four/five peer swarm can churn

@@ -1,9 +1,15 @@
 # Changelog
 
-## 1.3.9 — recalibrate peer admission after reducing small-swarm overhead (candidate)
+## 1.3.10 — reduce small-swarm admission charge (candidate)
 
-- Reduce the conservative per-peer and per-swarm admission estimates from 512/640 bytes to 450/400 bytes after measuring lower RSS for one- and two-peer swarms with the 1.3.8 storage changes. The estimates remain admission-accounting guards, not an RSS limit or a capacity guarantee.
-- Keep the existing service memory cap; candidate validation will measure added admission under a 1 GiB logic budget and preserve the 512 MiB S1 `MemAvailable` floor. This candidate is not deployed.
+- Keep the conservative 512-byte peer admission charge and reduce the per-swarm charge from 640 to 400 bytes after measuring lower RSS for small swarms with the 1.3.8 storage changes. The estimates remain admission-accounting guards, not an RSS limit or a capacity guarantee.
+- Keep the existing service memory cap; candidate validation will measure added admission under a 1 GiB logical budget and preserve the 512 MiB S1 `MemAvailable` floor. This candidate is not deployed.
+
+See the [1.3.10 validation ledger](docs/releases/1.3.10.md).
+
+## 1.3.9 — admission estimate calibration attempt (not promoted)
+
+- This candidate reduced both peer and swarm charges, but review found that its 450-byte peer charge was below measured RSS for the sparse single-peer shape. Its S1 build gates passed (181 tests), but no 1.3.9 binary was staged for release or used in a capacity test, and no production service was changed. The corrected 1.3.10 candidate changes only the swarm charge.
 
 See the [1.3.9 validation ledger](docs/releases/1.3.9.md).
 
@@ -11,8 +17,7 @@ See the [1.3.9 validation ledger](docs/releases/1.3.9.md).
 
 - Store peer slab IDs inline for swarms with up to four peers and avoid a per-swarm expiry index until a swarm reaches five peers. Large swarms retain indexed expiry lookup; the shard-wide expiry wheel and existing admission estimates are unchanged.
 - Report sampled state-benchmark admission p95/p99 at microsecond precision while retaining the existing millisecond fields.
-- S1 Linux gates passed for source commit `4ccedd3c17e52949b496994e74a0e6ddb428f0f9` (181 tests). In single-run 300,000-peer synthetic tests, peak RSS fell 45.6% for single-peer swarms and 37.3% for two-peer swarms; the dense shape used 2.7% more peak RSS. The candidate was not promoted, and its original admission estimates were unchanged. See the [1.3.8 validation ledger](docs/releases/1.3.8.md).
-
+- S1 gates passed (181 tests) on source commit `4ccedd3c17e52949b496994e74a0e6ddb428f0f9`. Single-run 300,000-peer synthetic tests showed peak RSS reductions of 45.6% for single-peer swarms and 37.3% for two-peer swarms, while the 50-peer dense shape used 2.7% more RSS. The candidate was not promoted.
 See the [1.3.8 validation ledger](docs/releases/1.3.8.md).
 
 ## 1.3.7 — Fix GitHub SVG path for Tracker Observatory

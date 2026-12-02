@@ -185,7 +185,7 @@ fn hard_limits_reject_without_evicting_existing_peer() {
 fn memory_limit_rolls_back_and_empty_shards_release_reservations() {
     let engine = SwarmEngine::new(EngineConfig {
         allow_private_ips: true,
-        memory_budget_bytes: 1_300,
+        memory_budget_bytes: 1_424,
         ..EngineConfig::default()
     });
     let a = request(7, v4(1), 1001, 1);
@@ -193,7 +193,7 @@ fn memory_limit_rolls_back_and_empty_shards_release_reservations() {
     engine.announce(&a, 0).unwrap();
     engine.announce(&b, 1).unwrap();
     assert_eq!((engine.stats().peers, engine.stats().swarms), (2, 1));
-    assert_eq!(engine.stats().estimated_bytes, 1_300);
+    assert_eq!(engine.stats().estimated_bytes, 1_424);
     let c = request(7, v4(3), 1003, 1);
     assert_eq!(engine.announce(&c, 2), Err(EngineError::MemoryBudget));
     assert_eq!((engine.stats().peers, engine.stats().swarms), (2, 1));
