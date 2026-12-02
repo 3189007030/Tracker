@@ -4,7 +4,8 @@ This table summarizes each version's ledger and deployment evidence. Status term
 
 | Version | Status | Promoted (UTC) | Built commit(s) | Tag → commit | Ledger | Notes |
 |---|---|---|---|---|---|---|
-| 1.3.8 | candidate | Not promoted | Candidate commit pending | No tag | [1.3.8](1.3.8.md) | Small-swarm inline IDs and expiry-index allocation reduction; capacity comparison and Linux gates pending. |
+| 1.3.9 | candidate | Not promoted | Candidate commit pending | No tag | [1.3.9](1.3.9.md) | Small-swarm allocation reduction plus measured admission-estimate recalibration; final gates and near-budget benchmark pending. |
+| 1.3.8 | not promoted | Not promoted | `4ccedd3c` | No tag | [1.3.8](1.3.8.md) | Four S1 gates passed (181 tests). Candidate peak RSS fell 45.6% for single-peer swarms and 37.3% for two-peer swarms at 300k peers; dense shape rose 2.7%. Superseded as a release candidate by 1.3.9 without cutover. |
 | 1.0.0 | superseded | 2026-11-10 19:26:34Z; 2026-11-11 03:41:05Z (web guide only) | `a828e425` (binaries; ledger names source `0bc0ef76`); `69bed920` (web-only correction) | None recorded | [1.0.0](1.0.0.md) | 118 tests recorded. Four full binary hashes not recorded. |
 | 1.0.1 | superseded | 2026-11-11 06:06:33Z | `09e8dd1` | None recorded | [1.0.1](1.0.1.md) | 116 tests passed. Four full binary hashes not recorded. |
 | 1.0.2 | superseded | 2026-11-11 09:48:09Z | `e39cdf5` | None recorded | [1.0.2](1.0.2.md) | 117 offline tests passed. Four full binary hashes not recorded. This patch release removed public APIs and tables; current version semantics classify structural/schema changes as minor. |

@@ -1,10 +1,17 @@
 # Changelog
 
+## 1.3.9 — recalibrate peer admission after reducing small-swarm overhead (candidate)
+
+- Reduce the conservative per-peer and per-swarm admission estimates from 512/640 bytes to 450/400 bytes after measuring lower RSS for one- and two-peer swarms with the 1.3.8 storage changes. The estimates remain admission-accounting guards, not an RSS limit or a capacity guarantee.
+- Keep the existing service memory cap; candidate validation will measure added admission under a 1 GiB logic budget and preserve the 512 MiB S1 `MemAvailable` floor. This candidate is not deployed.
+
+See the [1.3.9 validation ledger](docs/releases/1.3.9.md).
+
 ## 1.3.8 — reduce memory overhead for small swarms (candidate)
 
 - Store peer slab IDs inline for swarms with up to four peers and avoid a per-swarm expiry index until a swarm reaches five peers. Large swarms retain indexed expiry lookup; the shard-wide expiry wheel and existing admission estimates are unchanged.
 - Report sampled state-benchmark admission p95/p99 at microsecond precision while retaining the existing millisecond fields.
-- This is a source candidate. Capacity improvement, Linux gates, promotion and deployment remain unverified.
+- S1 Linux gates passed for source commit `4ccedd3c17e52949b496994e74a0e6ddb428f0f9` (181 tests). In single-run 300,000-peer synthetic tests, peak RSS fell 45.6% for single-peer swarms and 37.3% for two-peer swarms; the dense shape used 2.7% more peak RSS. The candidate was not promoted, and its original admission estimates were unchanged. See the [1.3.8 validation ledger](docs/releases/1.3.8.md).
 
 See the [1.3.8 validation ledger](docs/releases/1.3.8.md).
 
