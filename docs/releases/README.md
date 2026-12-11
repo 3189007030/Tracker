@@ -4,7 +4,8 @@ This table summarizes each version's ledger and deployment evidence. Status term
 
 | Version | Status | Promoted (UTC) | Built commit(s) | Tag → commit | Ledger | Notes |
 |---|---|---|---|---|---|---|
-| 1.3.12 | candidate | Not promoted | Candidate commit pending | No tag | [1.3.12](1.3.12.md) | Clippy-clean carry-forward of 1.3.11 expiry-index accounting. Exact gates and boundary benchmark pending. |
+| 1.3.13 | candidate | Not promoted | Candidate commit pending | No tag | [1.3.13](1.3.13.md) | Rustfmt-clean carry-forward of expiry-index accounting after the 1.3.12 gate. Exact gates and boundary benchmark pending. |
+| 1.3.12 | superseded candidate | Not promoted | Candidate commit pending | No tag | [1.3.12](1.3.12.md) | Clippy-clean carry-forward of 1.3.11 expiry-index accounting. Exact gates and boundary benchmark pending. |
 | 1.3.11 | superseded candidate | Not promoted | Candidate commit pending | No tag | [1.3.11](1.3.11.md) | Carry 1.3.10 storage and swarm-charge reductions, add expiry-index memory accounting. Gates and exact boundary benchmark pending. |
 | 1.3.10 | not promoted | Not promoted | Candidate commit pending | No tag | [1.3.10](1.3.10.md) | Superseded before final capacity gate by the 1.3.11 candidate, which adds dynamic expiry-index accounting. |
 | 1.3.9 | not promoted | Not promoted | `18ba71d1` | No tag | [1.3.9](1.3.9.md) | S1 gates passed (181 tests), but 450 B/peer fell below measured sparse-shape RSS; superseded before capacity test or deployment. |
@@ -42,4 +43,5 @@ This table summarizes each version's ledger and deployment evidence. Status term
 - The public `/releases/` directory contains assets for v1.0.0, v1.0.1, v1.0.2 and v1.0.4. It has no v1.0.3, 1.1.x or 1.2.x assets. The 1.0.0 ledger's `/releases/v1.0.0/` link is therefore present, not broken.
 - The 1.0.2 release removed public API routes and tables while retaining a patch version. Current version semantics classify structural/schema changes as minor; this policy does not rename past releases.
 - The 1.2.2 changelog overstated the feed effect of `poisoned_peers`; the correction and evidence are in the 1.2.5 ledger.
+
 

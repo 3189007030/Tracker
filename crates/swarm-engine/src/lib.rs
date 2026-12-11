@@ -954,9 +954,7 @@ impl SwarmEngine {
                 }
                 return Err(error);
             }
-            if new_swarm
-                && let Err(error) = self.reserve_swarm(needs_swarm_slot)
-            {
+            if new_swarm && let Err(error) = self.reserve_swarm(needs_swarm_slot) {
                 if needs_slot {
                     self.counts.peers.fetch_sub(1, Ordering::AcqRel);
                     self.counts
