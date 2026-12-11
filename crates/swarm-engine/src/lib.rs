@@ -22,6 +22,12 @@ const INLINE_SWARM_PEERS: usize = 4;
 // Conservative admission accounting, including estimated index/allocator cost.
 const PEER_BYTES: usize = 512;
 const SWARM_BYTES: usize = 400;
+// The per-swarm deadline index duplicates peer IDs and owns map nodes and
+// bucket allocations. Keep a fixed map allowance plus a conservative charge
+// for each high-water indexed peer. Charges remain until the swarm demotes.
+const SWARM_TIMER_INDEX_BASE_BYTES: usize = 128;
+const SWARM_TIMER_INDEX_PEER_BYTES: usize = 192;
+const SWARM_TIMER_INDEX_BUCKET_BYTES: usize = 128;
 const INLINE_EXPIRY_BUDGET: usize = 128;
 // Keep a gap between promotion and demotion so a four/five peer swarm can churn
 // without rebuilding its endpoint index each time.
@@ -301,6 +307,8 @@ struct Swarm {
     // Tiny swarms scan their at-most-four inline peer IDs when expiring.
     // Larger swarms promote to an indexed deadline map for bounded lookup.
     timers: Option<BTreeMap<u64, Vec<usize>>>,
+    timer_index_peer_slots: usize,
+    timer_index_bucket_slots: usize,
     v4: usize,
     v6: usize,
     seeders: u32,
@@ -517,7 +525,7 @@ impl Shard {
     fn remove(&mut self, id: usize, now: u64, cfg: &EngineConfig, counts: &Counters) {
         self.unschedule(id);
         let peer = self.peers[id].take().expect("live peer");
-        let (moved, empty, size) = {
+        let (moved, empty, size, timer_index_bytes) = {
             let swarm = self.swarms.get_mut(&peer.hash).expect("live swarm");
             swarm.ids.swap_remove(peer.swarm_pos);
             if let Some(index) = &mut swarm.endpoint_index {
@@ -535,14 +543,40 @@ impl Shard {
             if peer.seed {
                 swarm.seeders = swarm.seeders.saturating_sub(1);
             }
+            let size = swarm.ids.len();
+            let timer_index_bytes = if size <= ENDPOINT_INDEX_DEMOTE_AT && swarm.timers.is_some() {
+                SWARM_TIMER_INDEX_BASE_BYTES
+                    .saturating_add(
+                        swarm
+                            .timer_index_peer_slots
+                            .saturating_mul(SWARM_TIMER_INDEX_PEER_BYTES),
+                    )
+                    .saturating_add(
+                        swarm
+                            .timer_index_bucket_slots
+                            .saturating_mul(SWARM_TIMER_INDEX_BUCKET_BYTES),
+                    )
+            } else {
+                0
+            };
+            if timer_index_bytes > 0 {
+                swarm.timer_index_peer_slots = 0;
+                swarm.timer_index_bucket_slots = 0;
+            }
             (
                 swarm.ids.get(peer.swarm_pos).copied(),
                 swarm.ids.is_empty(),
-                swarm.ids.len(),
+                size,
+                timer_index_bytes,
             )
         };
         if let Some(moved) = moved {
             self.peers[moved].as_mut().expect("live peer").swarm_pos = peer.swarm_pos;
+        }
+        if timer_index_bytes > 0 {
+            counts
+                .estimated_bytes
+                .fetch_sub(timer_index_bytes, Ordering::AcqRel);
         }
         self.free.push(id);
         counts.peers.fetch_sub(1, Ordering::AcqRel);
@@ -770,6 +804,42 @@ impl SwarmEngine {
             };
             let deadline = now.saturating_add(ttl);
             let reschedule = deadline != old_deadline;
+            let timer_bucket_growth = if reschedule {
+                let swarm = &shard.swarms[&req.info_hash];
+                if let Some(timers) = &swarm.timers {
+                    let removes_old_bucket = timers
+                        .get(&old_deadline)
+                        .is_some_and(|bucket| bucket.len() == 1);
+                    let projected_buckets = timers
+                        .len()
+                        .saturating_sub(usize::from(removes_old_bucket))
+                        .saturating_add(usize::from(!timers.contains_key(&deadline)));
+                    projected_buckets.saturating_sub(swarm.timer_index_bucket_slots)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let timer_bucket_bytes =
+                timer_bucket_growth.saturating_mul(SWARM_TIMER_INDEX_BUCKET_BYTES);
+            if timer_bucket_bytes > 0
+                && !reserve(
+                    &self.counts.estimated_bytes,
+                    timer_bucket_bytes,
+                    self.cfg.memory_budget_bytes,
+                )
+            {
+                self.counts.rejected_memory.fetch_add(1, Ordering::Relaxed);
+                return Err(EngineError::MemoryBudget);
+            }
+            if timer_bucket_growth > 0 {
+                shard
+                    .swarms
+                    .get_mut(&req.info_hash)
+                    .expect("live swarm")
+                    .timer_index_bucket_slots += timer_bucket_growth;
+            }
             if reschedule {
                 shard.unschedule(id);
             }
@@ -811,20 +881,96 @@ impl SwarmEngine {
                 return Err(EngineError::SwarmPeerCapacity);
             }
             let needs_swarm_slot = new_swarm && shard.swarms.len() >= shard.swarm_slots;
-            if new_swarm {
-                self.reserve_swarm(needs_swarm_slot)?;
+            let current_swarm_size = if new_swarm {
+                0
+            } else {
+                shard.swarms[&req.info_hash].ids.len()
+            };
+            let next_swarm_size = current_swarm_size + 1;
+            let seed = req.left == 0;
+            let rare = next_swarm_size <= 3;
+            let ttl = if seed && rare {
+                self.cfg.cold_seed_ttl_secs
+            } else {
+                self.cfg.normal_ttl_secs
+            };
+            let deadline = now.saturating_add(ttl);
+            let swarm = (!new_swarm).then(|| &shard.swarms[&req.info_hash]);
+            let (promotes_timer_index, timer_peer_growth, timer_bucket_growth) = match swarm {
+                Some(swarm) if swarm.timers.is_some() => {
+                    let peer_growth = next_swarm_size.saturating_sub(swarm.timer_index_peer_slots);
+                    let projected_buckets = swarm
+                        .timers
+                        .as_ref()
+                        .expect("indexed swarm has timer map")
+                        .len()
+                        .saturating_add(usize::from(
+                            !swarm
+                                .timers
+                                .as_ref()
+                                .expect("indexed swarm has timer map")
+                                .contains_key(&deadline),
+                        ));
+                    (
+                        false,
+                        peer_growth,
+                        projected_buckets.saturating_sub(swarm.timer_index_bucket_slots),
+                    )
+                }
+                Some(swarm) if next_swarm_size == ENDPOINT_INDEX_PROMOTE_AT => {
+                    let mut deadlines: HashSet<u64> = swarm
+                        .ids
+                        .iter()
+                        .map(|id| shard.peers[*id].as_ref().expect("live peer").deadline)
+                        .collect();
+                    deadlines.insert(deadline);
+                    (true, next_swarm_size, deadlines.len())
+                }
+                _ => (false, 0, 0),
+            };
+            let timer_index_bytes = if promotes_timer_index {
+                SWARM_TIMER_INDEX_BASE_BYTES
+            } else {
+                0
+            }
+            .saturating_add(timer_peer_growth.saturating_mul(SWARM_TIMER_INDEX_PEER_BYTES))
+            .saturating_add(timer_bucket_growth.saturating_mul(SWARM_TIMER_INDEX_BUCKET_BYTES));
+            if timer_index_bytes > 0
+                && !reserve(
+                    &self.counts.estimated_bytes,
+                    timer_index_bytes,
+                    self.cfg.memory_budget_bytes,
+                )
+            {
+                self.counts.rejected_memory.fetch_add(1, Ordering::Relaxed);
+                return Err(EngineError::MemoryBudget);
             }
             let needs_slot = shard.free.is_empty();
             if let Err(error) = self.reserve_peer(needs_slot) {
-                if new_swarm {
-                    self.counts.swarms.fetch_sub(1, Ordering::AcqRel);
-                    if needs_swarm_slot {
-                        self.counts
-                            .estimated_bytes
-                            .fetch_sub(SWARM_BYTES, Ordering::AcqRel);
-                    }
+                if timer_index_bytes > 0 {
+                    self.counts
+                        .estimated_bytes
+                        .fetch_sub(timer_index_bytes, Ordering::AcqRel);
                 }
                 return Err(error);
+            }
+            if new_swarm {
+                if let Err(error) = self.reserve_swarm(needs_swarm_slot) {
+                    if needs_slot {
+                        self.counts.peers.fetch_sub(1, Ordering::AcqRel);
+                        self.counts
+                            .estimated_bytes
+                            .fetch_sub(PEER_BYTES, Ordering::AcqRel);
+                    } else {
+                        self.counts.peers.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    if timer_index_bytes > 0 {
+                        self.counts
+                            .estimated_bytes
+                            .fetch_sub(timer_index_bytes, Ordering::AcqRel);
+                    }
+                    return Err(error);
+                }
             }
             if new_swarm {
                 shard.swarms.insert(req.info_hash, Swarm::default());
@@ -864,6 +1010,8 @@ impl SwarmEngine {
             });
             let Shard { swarms, peers, .. } = &mut *shard;
             let swarm = swarms.get_mut(&req.info_hash).expect("live swarm");
+            swarm.timer_index_peer_slots += timer_peer_growth;
+            swarm.timer_index_bucket_slots += timer_bucket_growth;
             swarm.ids.push(id);
             if let Some(index) = &mut swarm.endpoint_index {
                 index.insert(endpoint, id);
@@ -1441,6 +1589,16 @@ mod tests {
             stopped.event = AnnounceEvent::Stopped;
             engine.announce(&stopped, 101).unwrap();
             check(n, n == 4);
+            let expected = if n == 4 {
+                5 * PEER_BYTES
+                    + SWARM_BYTES
+                    + SWARM_TIMER_INDEX_BASE_BYTES
+                    + 5 * SWARM_TIMER_INDEX_PEER_BYTES
+                    + SWARM_TIMER_INDEX_BUCKET_BYTES
+            } else {
+                5 * PEER_BYTES + SWARM_BYTES
+            };
+            assert_eq!(engine.stats().estimated_bytes, expected);
         }
         {
             let shard = lock(&engine.shards[engine.shard(&hash)]);
@@ -1460,6 +1618,118 @@ mod tests {
             (stats.peers, stats.swarms, stats.estimated_bytes),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn timer_index_charge_scales_with_peer_high_water_and_rolls_back_on_rejection() {
+        let make_engine = |memory_budget_bytes| {
+            SwarmEngine::new(EngineConfig {
+                allow_private_ips: true,
+                max_peers_per_swarm: 8,
+                memory_budget_bytes,
+                ..EngineConfig::default()
+            })
+        };
+        let peers: [AnnounceRequest; 6] =
+            std::array::from_fn(|n| request_for([54; 20], 13_000 + n as u16, false));
+
+        let six_peer_index_bytes = 6 * PEER_BYTES
+            + SWARM_BYTES
+            + SWARM_TIMER_INDEX_BASE_BYTES
+            + 6 * SWARM_TIMER_INDEX_PEER_BYTES
+            + SWARM_TIMER_INDEX_BUCKET_BYTES;
+        let engine = make_engine(six_peer_index_bytes + PEER_BYTES);
+        for peer in &peers[..5] {
+            engine.announce(peer, 100).unwrap();
+        }
+        assert_eq!(
+            engine.stats().estimated_bytes,
+            5 * PEER_BYTES
+                + SWARM_BYTES
+                + SWARM_TIMER_INDEX_BASE_BYTES
+                + 5 * SWARM_TIMER_INDEX_PEER_BYTES
+                + SWARM_TIMER_INDEX_BUCKET_BYTES
+        );
+        engine.announce(&peers[5], 100).unwrap();
+        assert_eq!(
+            engine.stats().estimated_bytes,
+            6 * PEER_BYTES
+                + SWARM_BYTES
+                + SWARM_TIMER_INDEX_BASE_BYTES
+                + 6 * SWARM_TIMER_INDEX_PEER_BYTES
+                + SWARM_TIMER_INDEX_BUCKET_BYTES
+        );
+        assert_eq!(engine.stats().rejected_memory, 0);
+        assert_eq!(
+            engine.announce(&request_for([54; 20], 13_006, false), 101),
+            Err(EngineError::MemoryBudget)
+        );
+        assert_eq!(engine.stats().peers, 6);
+        assert_eq!(engine.stats().rejected_memory, 1);
+        assert_eq!(engine.stats().estimated_bytes, six_peer_index_bytes);
+
+        let engine = make_engine(
+            4 * PEER_BYTES
+                + SWARM_BYTES
+                + SWARM_TIMER_INDEX_BASE_BYTES
+                + 5 * SWARM_TIMER_INDEX_PEER_BYTES
+                + SWARM_TIMER_INDEX_BUCKET_BYTES
+                - 1,
+        );
+        for peer in &peers[..4] {
+            engine.announce(peer, 100).unwrap();
+        }
+        assert_eq!(
+            engine.announce(&peers[4], 100),
+            Err(EngineError::MemoryBudget)
+        );
+        assert_eq!(engine.stats().peers, 4);
+        assert_eq!(engine.stats().swarms, 1);
+        assert_eq!(engine.stats().rejected_memory, 1);
+        assert_eq!(engine.stats().estimated_bytes, 4 * PEER_BYTES + SWARM_BYTES);
+    }
+
+    #[test]
+    fn timer_deadline_bucket_growth_is_charged_before_refresh() {
+        let initial_charge = 5 * PEER_BYTES
+            + SWARM_BYTES
+            + SWARM_TIMER_INDEX_BASE_BYTES
+            + 5 * SWARM_TIMER_INDEX_PEER_BYTES
+            + SWARM_TIMER_INDEX_BUCKET_BYTES;
+        let peers: [AnnounceRequest; 5] =
+            std::array::from_fn(|n| request_for([55; 20], 14_000 + n as u16, false));
+        let make_engine = |memory_budget_bytes| {
+            SwarmEngine::new(EngineConfig {
+                allow_private_ips: true,
+                max_peers_per_swarm: 8,
+                memory_budget_bytes,
+                ..EngineConfig::default()
+            })
+        };
+
+        let engine = make_engine(initial_charge + SWARM_TIMER_INDEX_BUCKET_BYTES - 1);
+        for peer in &peers {
+            engine.announce(peer, 100).unwrap();
+        }
+        assert_eq!(engine.stats().estimated_bytes, initial_charge);
+        assert_eq!(
+            engine.announce(&peers[0], 101),
+            Err(EngineError::MemoryBudget)
+        );
+        assert_eq!(engine.stats().estimated_bytes, initial_charge);
+        assert_eq!(engine.stats().rejected_memory, 1);
+
+        let engine = make_engine(initial_charge + SWARM_TIMER_INDEX_BUCKET_BYTES);
+        for peer in &peers {
+            engine.announce(peer, 100).unwrap();
+        }
+        engine.announce(&peers[0], 101).unwrap();
+        assert_eq!(
+            engine.stats().estimated_bytes,
+            initial_charge + SWARM_TIMER_INDEX_BUCKET_BYTES
+        );
+        let shard = lock(&engine.shards[engine.shard(&[55; 20])]);
+        assert_eq!(shard.swarms[&[55; 20]].timers.as_ref().unwrap().len(), 2);
     }
 
     #[test]

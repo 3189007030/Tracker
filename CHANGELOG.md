@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.11 — conservative expiry-index accounting candidate
+
+- Retain the 512-byte peer and 400-byte swarm admission charges.
+- Charge optional per-swarm expiry indexes for a base allocation, indexed peer slots and deadline buckets. Refund these reservations when the index demotes or a shard is reclaimed.
+- Preserve the native in-memory registry behavior. Restarting Tracker clears peer registrations and clients must announce again.
+
+See the 1.3.11 validation ledger in docs/releases/1.3.11.md.
+
 ## 1.3.10 — reduce small-swarm admission charge (candidate)
 
 - Keep the conservative 512-byte peer admission charge and reduce the per-swarm charge from 640 to 400 bytes after measuring lower RSS for small swarms with the 1.3.8 storage changes. The estimates remain admission-accounting guards, not an RSS limit or a capacity guarantee.

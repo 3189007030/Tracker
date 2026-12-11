@@ -46,4 +46,6 @@ Check the native `/healthz`, `/readyz` and `/stats.json`, and the website `/read
 
 Create a protected rollback copy of the current release and configuration before promotion. Switch `/opt/tracker-v1/current` atomically, restart only changed services, and verify readiness, the public API, feeds and real announce behavior. If a check fails, point `current` back to the preceding immutable directory and restart the affected units. Native peer state cannot be rolled back because it is not persisted.
 
+Keep only the current release and the immediately preceding qualified rollback release on S1. After the new release passes post-cutover checks, remove older release directories and duplicate build or rollback copies after verifying that no active unit, `current` link, ledger, checksum manifest or rollback record references them. Keep the release ledger and exact gate logs in the repository or its evidence directory.
+
 Keep private SSH, firewall, TLS, configuration, database and evidence backups off-host. Never place secrets, raw logs, private databases or keys in a source/runtime archive or in the public `/releases/` directory. Publish a release archive only after its validation ledger and checksum manifest have been reviewed.

@@ -4,7 +4,8 @@ This table summarizes each version's ledger and deployment evidence. Status term
 
 | Version | Status | Promoted (UTC) | Built commit(s) | Tag → commit | Ledger | Notes |
 |---|---|---|---|---|---|---|
-| 1.3.10 | candidate | Not promoted | Candidate commit pending | No tag | [1.3.10](1.3.10.md) | Preserve measured peer charge; reduce per-swarm admission charge from 640 to 400 bytes. Final gates and the exact admission-boundary benchmark pending. |
+| 1.3.11 | candidate | Not promoted | Candidate commit pending | No tag | [1.3.11](1.3.11.md) | Carry 1.3.10 storage and swarm-charge reductions, add expiry-index memory accounting. Gates and exact boundary benchmark pending. |
+| 1.3.10 | not promoted | Not promoted | Candidate commit pending | No tag | [1.3.10](1.3.10.md) | Superseded before final capacity gate by the 1.3.11 candidate, which adds dynamic expiry-index accounting. |
 | 1.3.9 | not promoted | Not promoted | `18ba71d1` | No tag | [1.3.9](1.3.9.md) | S1 gates passed (181 tests), but 450 B/peer fell below measured sparse-shape RSS; superseded before capacity test or deployment. |
 | 1.3.8 | not promoted | Not promoted | `4ccedd3c` | No tag | [1.3.8](1.3.8.md) | Four S1 gates passed (181 tests). Candidate peak RSS fell 45.6% for single-peer swarms and 37.3% for two-peer swarms at 300k peers; dense shape rose 2.7%. Superseded as a release candidate by 1.3.9 without cutover. |
 | 1.0.0 | superseded | 2026-11-10 19:26:34Z; 2026-11-11 03:41:05Z (web guide only) | `a828e425` (binaries; ledger names source `0bc0ef76`); `69bed920` (web-only correction) | None recorded | [1.0.0](1.0.0.md) | 118 tests recorded. Four full binary hashes not recorded. |
