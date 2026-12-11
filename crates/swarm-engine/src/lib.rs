@@ -954,23 +954,23 @@ impl SwarmEngine {
                 }
                 return Err(error);
             }
-            if new_swarm {
-                if let Err(error) = self.reserve_swarm(needs_swarm_slot) {
-                    if needs_slot {
-                        self.counts.peers.fetch_sub(1, Ordering::AcqRel);
-                        self.counts
-                            .estimated_bytes
-                            .fetch_sub(PEER_BYTES, Ordering::AcqRel);
-                    } else {
-                        self.counts.peers.fetch_sub(1, Ordering::AcqRel);
-                    }
-                    if timer_index_bytes > 0 {
-                        self.counts
-                            .estimated_bytes
-                            .fetch_sub(timer_index_bytes, Ordering::AcqRel);
-                    }
-                    return Err(error);
+            if new_swarm
+                && let Err(error) = self.reserve_swarm(needs_swarm_slot)
+            {
+                if needs_slot {
+                    self.counts.peers.fetch_sub(1, Ordering::AcqRel);
+                    self.counts
+                        .estimated_bytes
+                        .fetch_sub(PEER_BYTES, Ordering::AcqRel);
+                } else {
+                    self.counts.peers.fetch_sub(1, Ordering::AcqRel);
                 }
+                if timer_index_bytes > 0 {
+                    self.counts
+                        .estimated_bytes
+                        .fetch_sub(timer_index_bytes, Ordering::AcqRel);
+                }
+                return Err(error);
             }
             if new_swarm {
                 shard.swarms.insert(req.info_hash, Swarm::default());

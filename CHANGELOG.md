@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.12 — clippy-clean expiry-index accounting candidate
+
+- Keep the 512-byte peer and 400-byte swarm admission charges.
+- Charge optional per-swarm expiry indexes for their base, indexed peer slots and deadline buckets, with rollback-safe reservations.
+- Fold the Clippy correction into the candidate before the exact S1 gate. The native in-memory registry still resets on Tracker restart.
+
+See the 1.3.12 validation ledger in docs/releases/1.3.12.md.
+
 ## 1.3.11 — conservative expiry-index accounting candidate
 
 - Retain the 512-byte peer and 400-byte swarm admission charges.
