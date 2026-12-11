@@ -4,7 +4,7 @@ This table summarizes each version's ledger and deployment evidence. Status term
 
 | Version | Status | Promoted (UTC) | Built commit(s) | Tag → commit | Ledger | Notes |
 |---|---|---|---|---|---|---|
-| 1.3.13 | candidate | Not promoted | Candidate commit pending | No tag | [1.3.13](1.3.13.md) | Rustfmt-clean carry-forward of expiry-index accounting after the 1.3.12 gate. Exact gates and boundary benchmark pending. |
+| 1.3.13 | promoted | 2026-12-11 19:10:05Z | `23234ba1` | `v1.3.13` → `23234ba1` | [1.3.13](1.3.13.md) | Expiry-index accounting candidate passed four S1 gates, guarded capacity shapes, and public HTTP/UDP smoke. |
 | 1.3.12 | superseded candidate | Not promoted | Candidate commit pending | No tag | [1.3.12](1.3.12.md) | Clippy-clean carry-forward of 1.3.11 expiry-index accounting. Exact gates and boundary benchmark pending. |
 | 1.3.11 | superseded candidate | Not promoted | Candidate commit pending | No tag | [1.3.11](1.3.11.md) | Carry 1.3.10 storage and swarm-charge reductions, add expiry-index memory accounting. Gates and exact boundary benchmark pending. |
 | 1.3.10 | not promoted | Not promoted | Candidate commit pending | No tag | [1.3.10](1.3.10.md) | Superseded before final capacity gate by the 1.3.11 candidate, which adds dynamic expiry-index accounting. |
@@ -30,7 +30,7 @@ This table summarizes each version's ledger and deployment evidence. Status term
 | 1.3.1 | not promoted | Not promoted | Not built | No tag | [1.3.1](1.3.1.md) | Candidate work was folded into 1.3.5 before build or cutover. |
 | 1.3.5 | not promoted | Not promoted | `a48f9c9` | No tag | [1.3.5](1.3.5.md) | Four gates passed (177 tests); staged on S1 at 2026-11-20 20:57:20Z but not cut over after the standby IP-search check measured 2.9 s median. Superseded as a candidate by 1.3.6. |
 | 1.3.6 | promoted | 2026-11-22 10:55:25Z (`1.3.6-0b0f5626`) | `0b0f5626` | `v1.3.6` → `0b0f5626` | [1.3.6](1.3.6.md) | Four Linux gates passed (178 tests); 20 IP-search samples on 8082 standby had 27.9 ms median / 35.7 ms p95; final public/origin/API/feed/asset and HTTPS+UDP cleanup checks passed. Observatory uses 256/320 MiB limits; native 1.2.8 process and peers were preserved. |
-| 1.3.7 | promoted | 2026-11-29 13:53:23Z (`1.3.7-3b731d66`) | `3b731d66` | `v1.3.7` → `3b731d66` | [1.3.7](1.3.7.md) | Four Linux gates passed (178 tests); loopback wirecheck full pass and public HTTPS announce/discovery/scrape/stopped-cleanup smoke. Native `tracker-v1` was restarted onto 1.3.7, activating the 1.3.5 allocation reductions; the in-memory registry reset and rebuilt to ~1.10M peers by +1h45m at ~610 B/peer. Observatory and Nginx were not restarted. |
+| 1.3.7 | superseded | 2026-11-29 13:53:23Z (`1.3.7-3b731d66`) | `3b731d66` | `v1.3.7` → `3b731d66` | [1.3.7](1.3.7.md) | Superseded by the 1.3.13 promotion on 2026-12-11; retained as the qualified rollback release. |
 
 ## Known gaps in the record
 
