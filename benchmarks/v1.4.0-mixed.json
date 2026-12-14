@@ -1,0 +1,307 @@
+{
+  "baseline": [
+    {
+      "peers": 1200000,
+      "swarms": 630000,
+      "hwm_kib": 467216,
+      "p99_us": 31,
+      "engine_bytes": 1023840000,
+      "rejected": 0,
+      "busy": 0,
+      "refreshes": 0,
+      "peers_returned": 0,
+      "remaining": 0
+    },
+    {
+      "peers": 1200000,
+      "swarms": 630000,
+      "hwm_kib": 467388,
+      "p99_us": 24,
+      "engine_bytes": 1023840000,
+      "rejected": 0,
+      "busy": 0,
+      "refreshes": 0,
+      "peers_returned": 0,
+      "remaining": 0
+    },
+    {
+      "peers": 1200000,
+      "swarms": 630000,
+      "hwm_kib": 467324,
+      "p99_us": 30,
+      "engine_bytes": 1023840000,
+      "rejected": 0,
+      "busy": 0,
+      "refreshes": 0,
+      "peers_returned": 0,
+      "remaining": 0
+    }
+  ],
+  "candidate": [
+    {
+      "peers": 1200000,
+      "swarms": 630000,
+      "hwm_kib": 205424,
+      "p99_us": 11,
+      "engine_bytes": 233779648,
+      "rejected": 0,
+      "busy": 0,
+      "refreshes": 100000,
+      "peers_returned": 5000000,
+      "remaining": 0
+    },
+    {
+      "peers": 1200000,
+      "swarms": 630000,
+      "hwm_kib": 205356,
+      "p99_us": 11,
+      "engine_bytes": 233814272,
+      "rejected": 0,
+      "busy": 0,
+      "refreshes": 100000,
+      "peers_returned": 5000000,
+      "remaining": 0
+    },
+    {
+      "peers": 1200000,
+      "swarms": 630000,
+      "hwm_kib": 205020,
+      "p99_us": 15,
+      "engine_bytes": 233615744,
+      "rejected": 0,
+      "busy": 0,
+      "refreshes": 100000,
+      "peers_returned": 5000000,
+      "remaining": 0
+    }
+  ],
+  "ladder": [
+    {
+      "peers": 2000000,
+      "swarms": 1050000,
+      "hwm_kib": 335456,
+      "p99_us": 23,
+      "engine_bytes": 384685568,
+      "rejected": 0,
+      "busy": 0,
+      "refreshes": 100000,
+      "peers_returned": 5000000,
+      "remaining": 0
+    },
+    {
+      "peers": 2500000,
+      "swarms": 1312500,
+      "hwm_kib": 414724,
+      "p99_us": 22,
+      "engine_bytes": 476599488,
+      "rejected": 0,
+      "busy": 0,
+      "refreshes": 100000,
+      "peers_returned": 5000000,
+      "remaining": 0
+    },
+    {
+      "peers": 3000000,
+      "swarms": 1575000,
+      "hwm_kib": 497932,
+      "p99_us": 20,
+      "engine_bytes": 572924416,
+      "rejected": 0,
+      "busy": 0,
+      "refreshes": 100000,
+      "peers_returned": 5000000,
+      "remaining": 0
+    },
+    {
+      "peers": 3500000,
+      "swarms": 1837500,
+      "hwm_kib": 580708,
+      "p99_us": 27,
+      "engine_bytes": 668851072,
+      "rejected": 0,
+      "busy": 0,
+      "refreshes": 100000,
+      "peers_returned": 5000000,
+      "remaining": 0
+    }
+  ],
+  "pilot": {
+    "old": [
+      {
+        "service_p99_us": 500,
+        "attempted": 32064,
+        "success": 32064,
+        "busy": 0,
+        "p99_ms": 8,
+        "business_failures": 0,
+        "throughput_rps": 2671.7
+      },
+      {
+        "service_p99_us": 500,
+        "attempted": 32360,
+        "success": 32360,
+        "busy": 0,
+        "p99_ms": 3,
+        "business_failures": 0,
+        "throughput_rps": 2696.5
+      },
+      {
+        "service_p99_us": 500,
+        "attempted": 32375,
+        "success": 32375,
+        "busy": 0,
+        "p99_ms": 3,
+        "business_failures": 0,
+        "throughput_rps": 2697.8
+      }
+    ],
+    "new": [
+      {
+        "service_p99_us": 500,
+        "attempted": 32235,
+        "success": 32235,
+        "busy": 0,
+        "p99_ms": 5,
+        "business_failures": 0,
+        "throughput_rps": 2686.1
+      },
+      {
+        "service_p99_us": 500,
+        "attempted": 32305,
+        "success": 32305,
+        "busy": 0,
+        "p99_ms": 4,
+        "business_failures": 0,
+        "throughput_rps": 2691.6
+      },
+      {
+        "service_p99_us": 500,
+        "attempted": 32258,
+        "success": 32258,
+        "busy": 0,
+        "p99_ms": 5,
+        "business_failures": 0,
+        "throughput_rps": 2687.8
+      }
+    ]
+  },
+  "loopback": {
+    "old": [
+      {
+        "service_p99_us": 500,
+        "attempted": 80900,
+        "success": 80900,
+        "busy": 0,
+        "p99_ms": 3,
+        "business_failures": 0,
+        "throughput_rps": 2696.6
+      },
+      {
+        "service_p99_us": 500,
+        "attempted": 80918,
+        "success": 80918,
+        "busy": 0,
+        "p99_ms": 3,
+        "business_failures": 0,
+        "throughput_rps": 2697.2
+      },
+      {
+        "service_p99_us": 500,
+        "attempted": 80869,
+        "success": 80869,
+        "busy": 0,
+        "p99_ms": 4,
+        "business_failures": 0,
+        "throughput_rps": 2695.6
+      },
+      {
+        "service_p99_us": 500,
+        "attempted": 80628,
+        "success": 80628,
+        "busy": 0,
+        "p99_ms": 5,
+        "business_failures": 0,
+        "throughput_rps": 2687.5
+      },
+      {
+        "service_p99_us": 500,
+        "attempted": 80857,
+        "success": 80857,
+        "busy": 0,
+        "p99_ms": 3,
+        "business_failures": 0,
+        "throughput_rps": 2695.2
+      },
+      {
+        "service_p99_us": 500,
+        "attempted": 80764,
+        "success": 80764,
+        "busy": 0,
+        "p99_ms": 5,
+        "business_failures": 0,
+        "throughput_rps": 2692.0
+      }
+    ],
+    "new": [
+      {
+        "service_p99_us": 100,
+        "attempted": 80809,
+        "success": 80809,
+        "busy": 0,
+        "p99_ms": 3,
+        "business_failures": 0,
+        "throughput_rps": 2693.5
+      },
+      {
+        "service_p99_us": 100,
+        "attempted": 80983,
+        "success": 80983,
+        "busy": 0,
+        "p99_ms": 2,
+        "business_failures": 0,
+        "throughput_rps": 2699.4
+      },
+      {
+        "service_p99_us": 500,
+        "attempted": 80868,
+        "success": 80868,
+        "busy": 0,
+        "p99_ms": 3,
+        "business_failures": 0,
+        "throughput_rps": 2695.5
+      },
+      {
+        "service_p99_us": 500,
+        "attempted": 80916,
+        "success": 80916,
+        "busy": 0,
+        "p99_ms": 4,
+        "business_failures": 0,
+        "throughput_rps": 2697.1
+      },
+      {
+        "service_p99_us": 500,
+        "attempted": 80871,
+        "success": 80871,
+        "busy": 0,
+        "p99_ms": 3,
+        "business_failures": 0,
+        "throughput_rps": 2695.6
+      },
+      {
+        "service_p99_us": 500,
+        "attempted": 80955,
+        "success": 80955,
+        "busy": 0,
+        "p99_ms": 4,
+        "business_failures": 0,
+        "throughput_rps": 2698.4
+      }
+    ]
+  },
+  "processing_p99_ratio": 1.0,
+  "rss_reduction_pct": 56.06,
+  "p99_ratio": 0.367,
+  "network_p99_ratio": 0.857,
+  "minimum_available_kib": 831228
+}

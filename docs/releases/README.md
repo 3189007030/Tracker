@@ -4,7 +4,7 @@ This table summarizes each version's ledger and deployment evidence. Status term
 
 | Version | Status | Promoted (UTC) | Built commit(s) | Tag → commit | Ledger | Notes |
 |---|---|---|---|---|---|---|
-| 1.4.0 | candidate | Pending | Pending | No tag | [1.4.0](1.4.0.md) | Compact registry, fresh SQLite pair and independent observation lanes. |
+| 1.4.0 | promoted | 2026-12-14 09:34:27.713Z | `71205173` | `v1.4.0` → `71205173` | [1.4.0](1.4.0.md) | Fresh SQLite pair, 56.06% lower median admission peak RSS at 1.2M peers, dual-stack public smoke passed. |
 | 1.3.13 | promoted | 2026-12-11 19:10:05Z | `23234ba1` | `v1.3.13` → `23234ba1` | [1.3.13](1.3.13.md) | Expiry-index accounting candidate passed four S1 gates, guarded capacity shapes, and public HTTP/UDP smoke. |
 | 1.3.12 | superseded candidate | Not promoted | Candidate commit pending | No tag | [1.3.12](1.3.12.md) | Clippy-clean carry-forward of 1.3.11 expiry-index accounting. Exact gates and boundary benchmark pending. |
 | 1.3.11 | superseded candidate | Not promoted | Candidate commit pending | No tag | [1.3.11](1.3.11.md) | Carry 1.3.10 storage and swarm-charge reductions, add expiry-index memory accounting. Gates and exact boundary benchmark pending. |
