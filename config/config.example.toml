@@ -2,7 +2,7 @@
 http = "127.0.0.1:8081"
 udp_v4 = "0.0.0.0:6969"
 udp_v6 = "[::]:6969"
-max_peers = 2000000
+max_peers = 3500000
 max_swarms = 2000000
 max_peers_per_swarm = 10000
 memory_budget_mib = 1024

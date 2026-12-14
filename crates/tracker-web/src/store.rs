@@ -1,8 +1,11 @@
 //! Read-only access to the observatory's explicitly public projection.
+mod snapshot;
+
 use std::{
     collections::{HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -17,10 +20,17 @@ use url::Url;
 #[derive(Clone)]
 pub(crate) struct PublicStore {
     path: PathBuf,
+    index: Arc<snapshot::Cache>,
 }
 
 #[derive(Debug)]
 pub(crate) struct StoreError;
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Filters {
@@ -94,6 +104,7 @@ impl PublicStore {
     pub fn new(data_dir: impl AsRef<Path>) -> Self {
         Self {
             path: data_dir.as_ref().join("public.sqlite3"),
+            index: Arc::default(),
         }
     }
 
@@ -185,19 +196,7 @@ impl PublicStore {
         let Some(db) = self.open()? else {
             return Ok(warming());
         };
-        let payload: Option<Option<String>> = db.query_row(
-            "SELECT CASE WHEN length(CAST(payload AS BLOB))<=32768 THEN payload ELSE NULL END FROM documents WHERE key='overview'", [], |r| r.get(0),
-        ).optional().map_err(|_| StoreError)?;
-        match payload {
-            None => Ok(warming()),
-            Some(Some(payload)) => {
-                let mut overview: Overview =
-                    serde_json::from_str(&payload).map_err(|_| StoreError)?;
-                overview.version = VERSION.to_owned();
-                Ok(overview)
-            }
-            Some(None) => Err(StoreError),
-        }
+        Ok(read_overview(&db, tracker_model::unix_now())?.unwrap_or_else(warming))
     }
 
     pub fn page(&self, filters: Filters, now: i64) -> Result<Page, StoreError> {
@@ -219,17 +218,21 @@ impl PublicStore {
             });
         };
         let tx = db.transaction().map_err(|_| StoreError)?;
-        let overview: Option<Option<String>> = tx.query_row("SELECT CASE WHEN length(CAST(payload AS BLOB))<=32768 THEN payload ELSE NULL END FROM documents WHERE key='overview'", [], |r| r.get(0))
-            .optional().map_err(|_| StoreError)?;
-        let overview = match overview {
-            None => None,
-            Some(None) => return Err(StoreError),
-            Some(Some(payload)) => {
-                Some(serde_json::from_str::<Overview>(&payload).map_err(|_| StoreError)?)
-            }
-        };
-        let has_snapshot = overview.as_ref().is_some_and(|o| o.generated_at > 0);
+        let overview = read_overview(&tx, now)?;
+        let generated_at = overview.as_ref().map_or(0, |o| o.generated_at);
+        let has_snapshot = generated_at > 0;
         let warming = overview.is_none_or(|o| o.warming || o.generated_at <= 0);
+        if let Some(generation) = snapshot::generation(&tx)? {
+            let mut result = self
+                .index
+                .page(&tx, generation, &filters, now, generated_at)?;
+            result.has_snapshot = has_snapshot;
+            result.warming = warming;
+            tx.commit().map_err(|_| StoreError)?;
+            return Ok(result);
+        }
+
+        // Pre-projection database, including a migration before its first publication.
         let query: String = filters.query.chars().take(128).collect();
         let matched_ip = public_search_ip(&query);
         let ip_match_ids = matched_ip
@@ -642,9 +645,10 @@ impl PublicStore {
         id: &str,
         now: i64,
     ) -> Result<Option<Endpoint>, StoreError> {
-        let payload: Option<String> = db.query_row(
-            "SELECT payload FROM endpoints WHERE id=?1 AND length(CAST(payload AS BLOB))<=65536", [id], |r| r.get(0),
-        ).optional().map_err(|_| StoreError)?;
+        let mut statement = db.prepare_cached(
+            "SELECT payload FROM endpoints WHERE id=?1 AND length(CAST(payload AS BLOB))<=65536",
+        )?;
+        let payload: Option<String> = statement.query_row([id], |r| r.get(0)).optional()?;
         Ok(payload
             .filter(|p| p.len() <= 65_536)
             .and_then(|p| serde_json::from_str::<Endpoint>(&p).ok())
@@ -770,6 +774,32 @@ impl PublicStore {
             .collect();
         Ok(Some(entries))
     }
+}
+
+pub(super) fn snapshot_fresh(generated_at: i64, now: i64) -> bool {
+    generated_at > 0 && (0..=600).contains(&now.saturating_sub(generated_at))
+}
+
+fn read_overview(db: &Connection, now: i64) -> Result<Option<Overview>, StoreError> {
+    let payload: Option<Option<String>> = db
+        .query_row(
+            "SELECT CASE WHEN length(CAST(payload AS BLOB))<=32768 THEN payload END
+             FROM documents WHERE key='overview'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| StoreError)?;
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    let mut overview: Overview =
+        serde_json::from_str(&payload.ok_or(StoreError)?).map_err(|_| StoreError)?;
+    if overview.generated_at > 0 && !snapshot_fresh(overview.generated_at, now) {
+        crate::alerts::STALE.warn("stale_public_snapshot");
+    }
+    overview.version = VERSION.to_owned();
+    Ok(Some(overview))
 }
 
 /// The summary document, read from an already opened read-only connection.

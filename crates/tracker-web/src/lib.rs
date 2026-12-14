@@ -1,4 +1,5 @@
 //! Public website. All data access is through the read-only public projection.
+mod alerts;
 mod flags;
 mod html;
 mod store;
@@ -139,11 +140,10 @@ async fn read_store<T: Send + 'static>(
 ) -> Result<T, ReadError> {
     // Reject before spawning: neither the semaphore nor the blocking pool may
     // accumulate an unbounded queue of storage reads.
-    let permit = site
-        .read_permits
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ReadError::Busy)?;
+    let permit = site.read_permits.clone().try_acquire_owned().map_err(|_| {
+        alerts::READ_LIMIT.warn("store_read_limit");
+        ReadError::Busy
+    })?;
     let store = site.store.clone();
     tokio::task::spawn_blocking(move || {
         // The blocking task owns the permit, not its awaiting HTTP future.
@@ -489,10 +489,9 @@ async fn health() -> impl IntoResponse {
 async fn ready(State(site): State<Site>) -> Response {
     match read_store(&site, move |store| store.overview()).await {
         Ok(overview) => {
-            let age = unix_now().saturating_sub(overview.generated_at);
             // A fresh, valid snapshot can have no eligible trackers for days.
             // Evidence warming must not be confused with process readiness.
-            let ready = overview.generated_at > 0 && (0..=600).contains(&age);
+            let ready = store::snapshot_fresh(overview.generated_at, unix_now());
             let status = if ready {
                 StatusCode::OK
             } else {
@@ -732,6 +731,7 @@ async fn feed(
     let permit = match site.feed_permits.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
+            alerts::FEED_LIMIT.warn("feed_limit");
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 [

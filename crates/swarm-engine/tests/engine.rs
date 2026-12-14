@@ -355,3 +355,21 @@ fn production_address_policy_rejects_private_and_unspecified() {
             .is_ok()
     );
 }
+
+#[test]
+fn low_memory_rate_limit_only_applies_to_new_registrations() {
+    let engine = engine();
+    let mut first = request(1, v4(1), 1001, 1);
+    let second = request(1, v4(2), 1002, 1);
+    engine.set_growth_allowance(Some(1));
+    engine.announce(&first, 0).unwrap();
+    assert_eq!(engine.announce(&second, 1), Err(EngineError::MemoryBudget));
+    engine.announce(&first, 2).unwrap();
+    first.event = AnnounceEvent::Stopped;
+    engine.announce(&first, 3).unwrap();
+    assert_eq!(engine.stats().peers, 0);
+    engine.set_growth_allowance(None);
+    engine.announce(&second, 4).unwrap();
+    assert_eq!(engine.stats().rejected_paused, 1);
+    assert_eq!(engine.stats().rejected_memory, 1);
+}

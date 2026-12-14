@@ -115,23 +115,47 @@ fn attempted_protocol(o: &Observation) -> bool {
     o.result == "accepted" || o.result == "failed" || o.protocol_reply
 }
 
+fn append_event(db: &Connection, o: &Observation) -> Result<()> {
+    db.prepare_cached("INSERT INTO observations(endpoint_id,observed_at,family,stage,result,protocol_reply,http_status,latency_ms,error_category,target_ip) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?
+        .execute(params![o.endpoint_id,o.observed_at,o.family,o.stage,o.result,o.protocol_reply,o.http_status,o.latency_ms,o.error_category,o.target_ip])?;
+    Ok(())
+}
+
+fn read_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Observation> {
+    Ok(Observation {
+        endpoint_id: row.get(0)?,
+        observed_at: row.get(1)?,
+        family: row.get(2)?,
+        stage: row.get(3)?,
+        result: row.get(4)?,
+        protocol_reply: row.get(5)?,
+        http_status: row.get(6)?,
+        latency_ms: row.get(7)?,
+        error_category: row.get(8)?,
+        target_ip: row.get(9)?,
+    })
+}
+
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         let private = Connection::open(dir.join("private.sqlite3"))?;
+        let legacy:bool=private.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations') AND NOT EXISTS(SELECT 1 FROM pragma_table_info('observations') WHERE name='stage')",[],|r|r.get(0))?;
+        anyhow::ensure!(
+            !legacy,
+            "incompatible observation schema: use a fresh data directory"
+        );
         let public = Connection::open(dir.join("public.sqlite3"))?;
-        public.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
-        private.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE IF NOT EXISTS endpoints(id TEXT PRIMARY KEY,service_id TEXT NOT NULL,url TEXT NOT NULL UNIQUE,first_seen INTEGER NOT NULL,baseline INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY AUTOINCREMENT,endpoint_id TEXT NOT NULL,observed_at INTEGER NOT NULL,family TEXT NOT NULL,payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS observations_lookup ON observations(endpoint_id,observed_at); CREATE TABLE IF NOT EXISTS daily(endpoint_id TEXT NOT NULL, day INTEGER NOT NULL, family TEXT NOT NULL, checks INTEGER NOT NULL, successes INTEGER NOT NULL, replies INTEGER NOT NULL, PRIMARY KEY(endpoint_id,day,family)); CREATE TABLE IF NOT EXISTS samples(id INTEGER PRIMARY KEY AUTOINCREMENT,endpoint_id TEXT NOT NULL,sample_id TEXT NOT NULL,source TEXT NOT NULL,observed_at INTEGER NOT NULL,handshakes INTEGER NOT NULL,bitmap_observations INTEGER NOT NULL,coverage REAL); CREATE TABLE IF NOT EXISTS pauses(host TEXT PRIMARY KEY, until INTEGER NOT NULL);")?;
-        private.execute_batch("CREATE TABLE IF NOT EXISTS sample_catalog(sample_id TEXT PRIMARY KEY,source TEXT NOT NULL,info_hash BLOB NOT NULL,piece_count INTEGER NOT NULL,piece_length INTEGER NOT NULL,total_length INTEGER NOT NULL,observed_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS observed_peers(endpoint_id TEXT NOT NULL,sample_id TEXT NOT NULL,peer_key TEXT NOT NULL,observed_at INTEGER NOT NULL,PRIMARY KEY(endpoint_id,sample_id,peer_key)); CREATE INDEX IF NOT EXISTS sample_endpoint_time ON samples(endpoint_id,observed_at); CREATE INDEX IF NOT EXISTS sample_lookup ON samples(endpoint_id,sample_id,observed_at); CREATE INDEX IF NOT EXISTS observed_peers_time ON observed_peers(endpoint_id,observed_at); CREATE INDEX IF NOT EXISTS sample_age ON samples(observed_at); CREATE INDEX IF NOT EXISTS observed_peers_age ON observed_peers(observed_at); CREATE INDEX IF NOT EXISTS observations_age ON observations(observed_at); CREATE INDEX IF NOT EXISTS observation_revision ON observations(endpoint_id,id DESC);")?;
-        private.execute_batch(
-            "CREATE INDEX IF NOT EXISTS sample_revision ON samples(endpoint_id,id DESC);",
-        )?;
-        private.execute_batch("CREATE INDEX IF NOT EXISTS health_endpoint_time ON observations(endpoint_id,observed_at) WHERE json_extract(payload,'$.stage')='announce';")?;
-        private.execute_batch("CREATE TABLE IF NOT EXISTS announce_due(endpoint_id TEXT NOT NULL,family TEXT NOT NULL,resource TEXT NOT NULL,until INTEGER NOT NULL,PRIMARY KEY(endpoint_id,family,resource)); CREATE INDEX IF NOT EXISTS announce_due_expiry ON announce_due(until);")?;
-        private.execute_batch("CREATE TABLE IF NOT EXISTS activity_cursor(endpoint_id TEXT PRIMARY KEY,last_attempt INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS activity_cursor_order ON activity_cursor(last_attempt);")?;
-        private.execute_batch("CREATE TABLE IF NOT EXISTS endpoint_alias(alias_id TEXT PRIMARY KEY,canonical_id TEXT NOT NULL,target_ip TEXT NOT NULL,updated_at INTEGER NOT NULL);")?;
-        private.execute_batch("CREATE TABLE IF NOT EXISTS infrastructure(host TEXT PRIMARY KEY,payload TEXT NOT NULL,updated_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS infrastructure_age ON infrastructure(updated_at);")?;
-        private.execute_batch("CREATE TABLE IF NOT EXISTS pool_registry(sample_id TEXT PRIMARY KEY,hash BLOB NOT NULL,pool TEXT NOT NULL,source TEXT NOT NULL,payload TEXT NOT NULL,active INTEGER NOT NULL,updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS native_history(bucket INTEGER PRIMARY KEY,instance TEXT NOT NULL,payload TEXT NOT NULL); DROP TABLE IF EXISTS probe_traces;")?;
+        let incompatible:bool=public.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations') AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='publication_meta')",[],|r|r.get(0))?;
+        anyhow::ensure!(
+            !incompatible,
+            "incompatible public schema: use a fresh data directory"
+        );
+        for db in [&private, &public] {
+            db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-4096; PRAGMA wal_autocheckpoint=512;")?;
+        }
+        private.execute_batch(include_str!("private.sql"))?;
+        public.execute_batch(tracker_model::LIST_SCHEMA)?;
         {
             let mut columns = private.prepare("PRAGMA table_info(samples)")?;
             let names = columns
@@ -158,9 +182,7 @@ impl Store {
         // Upgrade old public databases in place; aggregate evidence and history
         // remain intact while sample identities and per-node traces disappear.
         public.execute_batch("PRAGMA secure_delete=ON; BEGIN; DROP TABLE IF EXISTS public_runs; DROP TABLE IF EXISTS public_samples; COMMIT;")?;
-        public.execute_batch(
-            "CREATE TABLE IF NOT EXISTS publication_meta(k TEXT PRIMARY KEY,v INTEGER NOT NULL);",
-        )?;
+        public.execute_batch("PRAGMA user_version=140;")?;
         public.execute_batch("CREATE INDEX IF NOT EXISTS public_observations_age ON observations(observed_at); CREATE TABLE IF NOT EXISTS publication_cache(endpoint_id TEXT PRIMARY KEY,event_revision INTEGER NOT NULL,sample_revision INTEGER NOT NULL,next_refresh INTEGER NOT NULL,service_id TEXT NOT NULL,colocated INTEGER NOT NULL,all_eligible INTEGER NOT NULL,interval_sec INTEGER NOT NULL);")?;
         // Rebuild alias policy on the first publication after a restart, even
         // when an earlier process refreshed it less than ten minutes ago.
@@ -223,7 +245,7 @@ impl Store {
         Ok(())
     }
     pub fn targets(&self) -> Result<Vec<(String, String, Option<i64>)>> {
-        let mut q = self.private.prepare("SELECT e.id,e.url,MAX(o.observed_at) FROM endpoints e LEFT JOIN observations o ON o.endpoint_id=e.id AND json_extract(o.payload,'$.stage')='announce' WHERE NOT EXISTS (SELECT 1 FROM endpoint_alias a WHERE a.alias_id=e.id) GROUP BY e.id ORDER BY MAX(o.observed_at) ASC LIMIT 256")?;
+        let mut q = self.private.prepare("SELECT e.id,e.url,MAX(o.observed_at) FROM endpoints e LEFT JOIN observations o ON o.endpoint_id=e.id AND o.stage='announce' WHERE NOT EXISTS (SELECT 1 FROM endpoint_alias a WHERE a.alias_id=e.id) GROUP BY e.id ORDER BY MAX(o.observed_at) ASC LIMIT 256")?;
         let rows = q
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -414,7 +436,6 @@ impl Store {
         Ok(())
     }
     pub fn next_sample(&self, endpoint: &str) -> Result<Option<(String, crate::samples::Sample)>> {
-        use rusqlite::OptionalExtension;
         let first = if rand::random::<bool>() {
             "software"
         } else {
@@ -425,16 +446,22 @@ impl Store {
         } else {
             "software"
         };
-        for pool in [first, other] {
-            let item = self.private.query_row("SELECT p.source,c.info_hash,c.piece_count,c.piece_length,c.total_length FROM pool_registry p JOIN sample_catalog c ON c.info_hash=p.hash WHERE p.active=1 AND p.pool=?3 AND (NOT EXISTS(SELECT 1 FROM announce_due d WHERE d.endpoint_id=?1 AND d.family='ipv4' AND d.resource=c.sample_id AND d.until>?2) OR NOT EXISTS(SELECT 1 FROM announce_due d WHERE d.endpoint_id=?1 AND d.family='ipv6' AND d.resource=c.sample_id AND d.until>?2)) ORDER BY RANDOM() LIMIT 1",params![endpoint,unix_now(),pool],|r| {
+        if let Some(sample) = self.next_sample_in(endpoint, first)? {
+            return Ok(Some(sample));
+        }
+        self.next_sample_in(endpoint, other)
+    }
+    pub fn next_sample_in(
+        &self,
+        endpoint: &str,
+        pool: &str,
+    ) -> Result<Option<(String, crate::samples::Sample)>> {
+        use rusqlite::OptionalExtension;
+        let item = self.private.query_row("SELECT p.source,c.info_hash,c.piece_count,c.piece_length,c.total_length FROM pool_registry p JOIN sample_catalog c ON c.info_hash=p.hash WHERE p.active=1 AND p.pool=?3 AND (NOT EXISTS(SELECT 1 FROM announce_due d WHERE d.endpoint_id=?1 AND d.family='ipv4' AND d.resource=c.sample_id AND d.until>?2) OR NOT EXISTS(SELECT 1 FROM announce_due d WHERE d.endpoint_id=?1 AND d.family='ipv6' AND d.resource=c.sample_id AND d.until>?2)) ORDER BY RANDOM() LIMIT 1",params![endpoint,unix_now(),pool],|r| {
             let raw:Vec<u8>=r.get(1)?; let hash:[u8;20]=raw.try_into().map_err(|_|rusqlite::Error::InvalidQuery)?;
             Ok((r.get(0)?,crate::samples::Sample { info_hash:hash,piece_count:r.get::<_,i64>(2)? as usize,piece_length:r.get::<_,i64>(3)? as u64,total_length:r.get::<_,i64>(4)? as u64 }))
         }).optional()?;
-            if item.is_some() {
-                return Ok(item);
-            }
-        }
-        Ok(None)
+        Ok(item)
     }
     pub fn sample_evidence(&mut self, evidence: ActivityEvidence<'_>) -> Result<()> {
         let ActivityEvidence {
@@ -465,7 +492,11 @@ impl Store {
             .or_else(|| stages.iter().find(|o| o.stage == "handshake"));
         tx.execute("INSERT INTO samples(endpoint_id,sample_id,source,observed_at,handshakes,bitmap_observations,coverage,announce_result,announce_error,handshake_result,handshake_error) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![endpoint,sample_id,source,now,peers.len() as i64,bitmaps as i64,coverage,announce.map(|o|o.result.as_str()),announce.and_then(|o|o.error_category.as_deref()),handshake.map(|o|o.result.as_str()),handshake.and_then(|o|o.error_category.as_deref())])?;
         for observation in stages {
-            tx.execute("INSERT INTO observations(endpoint_id,observed_at,family,payload) VALUES (?1,?2,?3,?4)",params![endpoint,observation.observed_at,observation.family,serde_json::to_string(observation)?])?;
+            anyhow::ensure!(
+                observation.endpoint_id == endpoint,
+                "sample endpoint mismatch"
+            );
+            append_event(&tx, observation)?;
         }
         tx.commit()?;
         Ok(())
@@ -476,12 +507,7 @@ impl Store {
         Ok(())
     }
     pub fn record(&mut self, obs: &Observation) -> Result<()> {
-        let encoded = serde_json::to_string(obs)?;
-        self.private.execute(
-            "INSERT INTO observations(endpoint_id,observed_at,family,payload) VALUES (?1,?2,?3,?4)",
-            params![obs.endpoint_id, obs.observed_at, obs.family, encoded],
-        )?;
-        Ok(())
+        append_event(&self.private, obs)
     }
     /// Duplicate endpoint -> canonical endpoint mapping maintained by
     /// [`Store::refresh_aliases`]. Aliases stay published (resolvable by id)
@@ -572,7 +598,7 @@ impl Store {
         let mut latest = std::collections::HashMap::<String, Vec<(String, i64)>>::new();
         {
             let mut q = self.private.prepare(
-                "SELECT endpoint_id,family,result,observed_at FROM (SELECT endpoint_id,family,json_extract(payload,'$.result') AS result,observed_at,ROW_NUMBER() OVER (PARTITION BY endpoint_id,family ORDER BY observed_at DESC,id DESC) AS rn FROM observations WHERE observed_at>=?1 AND json_extract(payload,'$.stage')='announce') WHERE rn=1",
+                "SELECT endpoint_id,family,result,observed_at FROM (SELECT endpoint_id,family,result,observed_at,ROW_NUMBER() OVER (PARTITION BY endpoint_id,family ORDER BY observed_at DESC,id DESC) AS rn FROM observations WHERE observed_at>=?1 AND stage='announce') WHERE rn=1",
             )?;
             let rows = q.query_map([since], |r| {
                 Ok((
@@ -596,7 +622,7 @@ impl Store {
         let mut observed_ip = std::collections::HashMap::<String, Vec<String>>::new();
         {
             let mut q = self.private.prepare(
-                "SELECT endpoint_id,family,target_ip FROM (SELECT endpoint_id,family,json_extract(payload,'$.target_ip') AS target_ip,observed_at,ROW_NUMBER() OVER (PARTITION BY endpoint_id,family ORDER BY observed_at DESC,id DESC) AS rn FROM observations WHERE observed_at>=?1 AND json_extract(payload,'$.stage')='announce' AND json_extract(payload,'$.target_ip') IS NOT NULL) WHERE rn=1",
+                "SELECT endpoint_id,family,target_ip FROM (SELECT endpoint_id,family,target_ip,observed_at,ROW_NUMBER() OVER (PARTITION BY endpoint_id,family ORDER BY observed_at DESC,id DESC) AS rn FROM observations WHERE observed_at>=?1 AND stage='announce' AND target_ip IS NOT NULL) WHERE rn=1",
             )?;
             let rows = q.query_map([since], |r| {
                 Ok((
@@ -815,9 +841,17 @@ impl Store {
         }
         let aliases = self.alias_map()?;
         // Summarize the soon-to-expire detail before pruning; rebuild is idempotent.
+        if self
+            .value("pruned_at")?
+            .is_none_or(|t| now.saturating_sub(t) >= 300)
         {
             let prune = self.private.transaction()?;
-            prune.execute("INSERT INTO daily SELECT endpoint_id,CAST(observed_at/86400 AS INTEGER),family,SUM(CASE WHEN json_extract(payload,'$.result') IN ('accepted','failed') THEN 1 ELSE 0 END),SUM(CASE WHEN json_extract(payload,'$.result')='accepted' THEN 1 ELSE 0 END),SUM(CASE WHEN json_extract(payload,'$.protocol_reply')=1 THEN 1 ELSE 0 END) FROM observations WHERE observed_at<?1 AND json_extract(payload,'$.stage')='announce' GROUP BY endpoint_id,CAST(observed_at/86400 AS INTEGER),family ON CONFLICT(endpoint_id,day,family) DO UPDATE SET checks=checks+excluded.checks,successes=successes+excluded.successes,replies=replies+excluded.replies", [now-7*86400])?;
+            prune.execute("INSERT INTO daily SELECT endpoint_id,CAST(observed_at/86400 AS INTEGER),family,
+                SUM(result IN ('accepted','failed')),SUM(result='accepted'),SUM(protocol_reply),
+                SUM(result IN ('accepted','failed') OR protocol_reply)
+                FROM observations WHERE observed_at<?1 AND stage='announce' GROUP BY endpoint_id,CAST(observed_at/86400 AS INTEGER),family
+                ON CONFLICT(endpoint_id,day,family) DO UPDATE SET checks=checks+excluded.checks,successes=successes+excluded.successes,
+                replies=replies+excluded.replies,reply_checks=reply_checks+excluded.reply_checks",[now-7*86400])?;
             prune.execute(
                 "DELETE FROM observations WHERE observed_at<?1",
                 [now - 7 * 86400],
@@ -853,6 +887,7 @@ impl Store {
                 "DELETE FROM infrastructure WHERE updated_at<?1",
                 [now - 7 * 86400],
             )?;
+            prune.execute("INSERT OR REPLACE INTO meta VALUES ('pruned_at',?1)", [now])?;
             prune.commit()?;
         }
         let mut query = self.private.prepare(
@@ -909,23 +944,53 @@ impl Store {
         let tx = self.public.transaction()?;
         use rusqlite::OptionalExtension;
         let mut cached_publication = tx.prepare_cached(
-            "SELECT e.payload,c.all_eligible FROM publication_cache c
-             JOIN endpoints e ON e.id=c.endpoint_id
+            "SELECT e.next4,e.next6 FROM publication_cache c
+             JOIN endpoint_view e ON e.id=c.endpoint_id JOIN endpoints p ON p.id=e.id
              WHERE c.endpoint_id=?1 AND c.event_revision=?2 AND c.sample_revision=?3
-               AND c.next_refresh>?4 AND c.service_id=?5 AND c.colocated=?6 AND c.interval_sec=?7",
+               AND c.next_refresh>?4 AND c.service_id=?5 AND c.colocated=?6 AND c.interval_sec=?7
+               AND e.first_seen=?8 AND e.baseline=?9 AND e.alias_of IS ?10",
         )?;
-        // A cursor is committed with the public rows, so an interrupted pass
-        // can be retried without gaps or duplication. IDs never reuse after prune.
-        let cursor: i64 =
-            tx.query_row("SELECT COALESCE(MAX(id),0) FROM observations", [], |r| {
-                r.get(0)
-            })?;
-        {
-            let mut events=self.private.prepare("SELECT id,endpoint_id,observed_at,family,payload FROM observations WHERE id>?1 AND observed_at>=?2 ORDER BY id")?;
-            let mut rows = events.query(params![cursor, now - 7 * 86400])?;
+        // Persist the private sequence watermark in the same transaction as the rows.
+        // A bounded rolling audit also repairs missing rows below the watermark.
+        let cursor: i64 = tx.query_row(
+            "SELECT COALESCE((SELECT v FROM publication_meta WHERE k='event_cursor'),0)",
+            [],
+            |r| r.get(0),
+        )?;
+        let audit: i64 = tx.query_row(
+            "SELECT COALESCE((SELECT v FROM publication_meta WHERE k='audit_cursor'),0)",
+            [],
+            |r| r.get(0),
+        )?;
+        for (key, start, end, limit) in [
+            ("event_cursor", cursor, i64::MAX, -1),
+            ("audit_cursor", audit, cursor, 64),
+        ] {
+            let mut events=self.private.prepare_cached("SELECT endpoint_id,observed_at,family,stage,result,protocol_reply,http_status,latency_ms,error_category,target_ip,id FROM observations WHERE id>?1 AND id<=?2 AND observed_at>=?3 ORDER BY id LIMIT ?4")?;
+            let mut rows = events.query(params![start, end, now - 7 * 86400, limit])?;
+            let mut insert=tx.prepare_cached("INSERT OR IGNORE INTO observations(id,endpoint_id,observed_at,family,payload) VALUES (?1,?2,?3,?4,?5)")?;
+            let mut last = start;
             while let Some(row) = rows.next()? {
-                tx.execute("INSERT OR IGNORE INTO observations(id,endpoint_id,observed_at,family,payload) VALUES (?1,?2,?3,?4,?5)",params![row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?])?;
+                let mut event = read_event(row)?;
+                if event.error_category.as_deref() == Some("poisoned_peers") {
+                    event.error_category = None;
+                }
+                last = row.get(10)?;
+                insert.execute(params![
+                    last,
+                    event.endpoint_id,
+                    event.observed_at,
+                    event.family,
+                    serde_json::to_string(&event)?
+                ])?;
             }
+            if limit > 0 && last == start {
+                last = 0;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO publication_meta VALUES (?1,?2)",
+                params![key, last],
+            )?;
         }
         tx.execute(
             "DELETE FROM observations WHERE observed_at<?1",
@@ -1020,9 +1085,6 @@ impl Store {
                 params![serde_json::to_string(&statuses)?, now],
             )?;
         }
-        let mut all_candidates = Vec::new();
-        let mut standard_candidates = Vec::new();
-        let mut best_candidates = Vec::new();
         for (
             endpoint_id,
             service_id,
@@ -1052,7 +1114,7 @@ impl Store {
             let colocated = own_hosts
                 .iter()
                 .any(|h| h.eq_ignore_ascii_case(parsed.host_str().unwrap_or_default()));
-            let cached: Option<(String, i64)> = cached_publication
+            let cached: Option<(Option<i64>, Option<i64>)> = cached_publication
                 .query_row(
                     params![
                         endpoint_id,
@@ -1061,66 +1123,41 @@ impl Store {
                         now,
                         service_id,
                         colocated as i64,
-                        interval as i64
+                        interval as i64,
+                        service_first_seen,
+                        service_baseline,
+                        alias_of
                     ],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            if let Some((payload, all_eligible)) = cached
-                && let Ok(mut endpoint) = serde_json::from_str::<Endpoint>(&payload)
-                && endpoint.first_seen == service_first_seen
-                && endpoint.baseline == service_baseline
-                && endpoint.alias_of == alias_of
-            {
-                // Host backoff and family schedules can change without a new observation.
-                // Keep the cached evidence and update just the public schedule in that case.
-                let mut schedule_changed = false;
-                for family in &mut endpoint.families {
-                    let scheduled = next_check(&family.family);
-                    schedule_changed |= family.next_check_at != scheduled;
-                    family.next_check_at = scheduled;
-                }
-                if schedule_changed {
+            let deadlines = (next_check("ipv4"), next_check("ipv6"));
+            if let Some(previous) = cached {
+                if previous != deadlines {
+                    let raw: String = tx.query_row(
+                        "SELECT payload FROM endpoints WHERE id=?1",
+                        [endpoint_id],
+                        |r| r.get(0),
+                    )?;
+                    let mut endpoint: Endpoint = serde_json::from_str(&raw)?;
+                    for family in &mut endpoint.families {
+                        family.next_check_at = next_check(&family.family);
+                    }
                     tx.execute(
                         "UPDATE endpoints SET payload=?1 WHERE id=?2",
                         params![serde_json::to_string(&endpoint)?, endpoint_id],
                     )?;
-                }
-                // Aliases are published for id lookups but never listed as feed
-                // candidates, and a cached payload whose alias status changed
-                // is rebuilt below instead of reused.
-                if endpoint.alias_of.is_none() {
-                    let poisoned = url.contains("durukanbal.com");
-                    let score = endpoint.evidence.success_rate_24h.unwrap_or(0.0);
-                    let candidate = (
-                        service_id.clone(),
-                        url.clone(),
-                        score,
-                        endpoint.evidence.sample_count_7d as usize,
-                        endpoint.evidence.median_latency_ms.unwrap_or(f64::INFINITY),
-                    );
-                    if !poisoned && all_eligible != 0 {
-                        all_candidates.push(candidate.clone());
-                    }
-                    if !poisoned && endpoint.evidence.standard_eligible {
-                        standard_candidates.push(candidate.clone());
-                    }
-                    if !poisoned && endpoint.evidence.best_eligible {
-                        best_candidates.push(candidate);
-                    }
+                    tx.execute(
+                        "UPDATE endpoint_view SET next4=?1,next6=?2 WHERE id=?3",
+                        params![deadlines.0, deadlines.1, endpoint_id],
+                    )?;
                 }
                 continue;
             }
-            let mut q = self.private.prepare("SELECT payload FROM observations WHERE endpoint_id=?1 AND observed_at>=?2 AND json_extract(payload,'$.stage')='announce' ORDER BY observed_at ASC")?;
+            let mut q = self.private.prepare_cached("SELECT endpoint_id,observed_at,family,stage,result,protocol_reply,http_status,latency_ms,error_category,target_ip FROM observations WHERE endpoint_id=?1 AND observed_at BETWEEN ?2 AND ?3 AND stage='announce' ORDER BY observed_at ASC,id ASC")?;
             let observations = q
-                .query_map(params![endpoint_id, now - 7 * 86400], |r| {
-                    r.get::<_, String>(0)
-                })?
-                .filter_map(|r| {
-                    r.ok()
-                        .and_then(|s| serde_json::from_str::<Observation>(&s).ok())
-                })
-                .collect::<Vec<_>>();
+                .query_map(params![endpoint_id, now - 7 * 86400, now], read_event)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut family_status = Vec::new();
             for family in ["ipv4", "ipv6"] {
                 if let Some(o) = observations.iter().rev().find(|o| o.family == family) {
@@ -1269,35 +1306,14 @@ impl Store {
                 standard_eligible: standard,
                 best_eligible: best,
             };
-            let candidate = (
-                service_id.clone(),
-                url.clone(),
-                successes as f64 / (recent.len().max(1) as f64),
-                sample_ids.len(),
-                median,
-            );
-            if alias_of.is_none() {
-                if !poisoned
-                    && observations
-                        .iter()
-                        .any(|o| o.observed_at >= now - 86400 && o.result == "accepted")
-                {
-                    all_candidates.push(candidate.clone());
-                }
-                if standard {
-                    standard_candidates.push(candidate.clone());
-                }
-                if best {
-                    best_candidates.push(candidate);
-                }
-            }
             let updated_at = observations
                 .last()
                 .map(|o| o.observed_at)
                 .unwrap_or(*first_seen);
-            let all_eligible = observations
-                .iter()
-                .any(|o| o.observed_at >= now - 86400 && o.result == "accepted");
+            let all_eligible = !poisoned
+                && observations
+                    .iter()
+                    .any(|o| o.observed_at >= now - 86400 && o.result == "accepted");
             let mut next_refresh = now + 3600;
             for o in &observations {
                 for expiry in [
@@ -1342,6 +1358,14 @@ impl Store {
                     .unwrap_or_default(),
                 alias_of: alias_of.clone(),
             };
+            let latest = |family: &str| {
+                observations
+                    .iter()
+                    .rev()
+                    .find(|o| o.family == family)
+                    .and_then(|o| o.target_ip.as_deref())
+            };
+            tx.prepare_cached("INSERT OR REPLACE INTO endpoint_view(id,url,protocol,service_id,rate,samples,latency,alias_of,ipv4,ipv6,standard,best,all_eligible,next4,next6,first_seen,baseline) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![endpoint_id,url,endpoint.protocol,service_id,endpoint.evidence.success_rate_24h,endpoint.evidence.sample_count_7d,endpoint.evidence.median_latency_ms,alias_of,latest("ipv4"),latest("ipv6"),standard,best,all_eligible,deadlines.0,deadlines.1,service_first_seen,service_baseline])?;
             tx.execute("INSERT INTO endpoints VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET service_id=excluded.service_id,url=excluded.url,first_seen=excluded.first_seen,baseline=excluded.baseline,updated_at=excluded.updated_at,payload=excluded.payload WHERE endpoints.payload!=excluded.payload OR endpoints.service_id!=excluded.service_id", params![endpoint_id, service_id, url, service_first_seen, service_baseline as i64, updated_at, serde_json::to_string(&endpoint)?])?;
             tx.execute(
                 "INSERT OR REPLACE INTO publication_cache VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -1358,25 +1382,27 @@ impl Store {
             )?;
         }
         drop(cached_publication);
-        let choose =
-            |mut candidates: Vec<(String, String, f64, usize, f64)>, limit: usize| -> Vec<String> {
-                candidates.sort_by(|a, b| {
-                    b.2.total_cmp(&a.2)
-                        .then(b.3.cmp(&a.3))
-                        .then(a.4.total_cmp(&b.4))
-                        .then(a.1.cmp(&b.1))
-                });
-                let mut seen = std::collections::HashSet::new();
-                candidates
-                    .into_iter()
-                    .filter_map(|c| seen.insert(c.0).then_some(c.1))
-                    .take(limit)
-                    .collect()
-            };
-        let standard = choose(standard_candidates, 100);
-        let best = choose(best_candidates, 20);
-        let all = choose(all_candidates, usize::MAX);
+        // Ranking and service deduplication use the same order for all three lists.
+        let choose = |gate: &str, limit: usize| -> Result<Vec<String>> {
+            let mut q=tx.prepare(&format!("SELECT service_id,url FROM endpoint_view WHERE alias_of IS NULL AND {gate}=1 ORDER BY COALESCE(rate,0) DESC,samples DESC,COALESCE(latency,1.0e99),url"))?;
+            let mut seen = std::collections::HashSet::new();
+            let mut selected = Vec::new();
+            let mut candidates = q.query([])?;
+            while let Some(row) = candidates.next()? {
+                if seen.insert(row.get::<_, String>(0)?) {
+                    selected.push(row.get(1)?);
+                }
+                if selected.len() >= limit {
+                    break;
+                }
+            }
+            Ok(selected)
+        };
+        let standard = choose("standard", 100)?;
+        let best = choose("best", 20)?;
+        let all = choose("all_eligible", usize::MAX)?;
         let feeds = [
+            ("trackers_all.txt", all.clone()),
             ("trackers.txt", standard.clone()),
             ("trackers_best.txt", best.clone()),
             (
@@ -1405,19 +1431,15 @@ impl Store {
             ),
         ];
         for (name, entries) in feeds {
-            tx.execute(
-                "INSERT OR REPLACE INTO documents VALUES (?1,?2,?3)",
-                params![
-                    format!("feed:{name}"),
-                    serde_json::to_string(&entries.join("\n"))?,
-                    now
-                ],
-            )?;
+            let key = format!("feed:{name}");
+            let payload = serde_json::to_string(&entries.join("\n"))?;
+            if tx.execute("INSERT INTO documents VALUES (?1,?2,?3) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at WHERE documents.payload!=excluded.payload",params![key,payload,now])?!=0 {
+                tx.execute("DELETE FROM subscription_entries WHERE feed=?1",[name])?;
+                let mut insert=tx.prepare_cached("INSERT INTO subscription_entries VALUES (?,?,?)")?;
+                for (position,url) in entries.iter().enumerate(){insert.execute(params![name,position,url])?;}
+            }
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO documents VALUES ('feed:trackers_all.txt',?1,?2)",
-            params![serde_json::to_string(&all.join("\n"))?, now],
-        )?;
+        tx.execute("INSERT INTO publication_meta VALUES ('generation',1) ON CONFLICT(k) DO UPDATE SET v=v+1",[])?;
         // Overview totals describe origins, not duplicate aliases.
         let mut visible_services = std::collections::HashSet::new();
         let mut visible_endpoints = 0usize;
@@ -2381,6 +2403,11 @@ mod tests {
             store.publish(1800, &[])?;
             assert_eq!(published_feed(&store, "trackers_all.txt")?, url);
             assert_eq!(published_overview(&store)?.all_count, 1);
+            assert!(!store.public.query_row(
+                "SELECT EXISTS(SELECT 1 FROM observations WHERE instr(payload,'poisoned_peers')>0)",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?);
             let endpoint = published_endpoint(&store, url)?;
             assert_eq!(endpoint.evidence.checks_24h, 1);
             assert_eq!(endpoint.evidence.successes_24h, 1);
@@ -2786,6 +2813,111 @@ mod tests {
         assert!(!all.contains(first_duplicate) && !all.contains(second));
         let overview = published_overview(&store)?;
         assert_eq!((overview.endpoints, overview.services), (2, 2));
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_incompatible_data_before_creating_public_projection() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tracker-old-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("private.sqlite3");
+        Connection::open(&path)?.execute_batch("CREATE TABLE observations(id INTEGER PRIMARY KEY,payload TEXT);INSERT INTO observations VALUES (11,'old');")?;
+        assert!(Store::open(&dir).is_err());
+        assert!(!dir.join("public.sqlite3").exists());
+        assert_eq!(
+            Connection::open(path)?.query_row("SELECT payload FROM observations", [], |row| row
+                .get::<_, String>(0))?,
+            "old"
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn audit_replays_holes_and_full_rebuild_matches_cached_publication() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tracker-audit-{}", rand::random::<u64>()));
+        let mut store = Store::open(&dir)?;
+        let url = "https://audit.example.org/announce";
+        store.ingest(&[url.into()], &Default::default())?;
+        let id = target_id(&store, url)?;
+        let now = unix_now();
+        for n in 0..130 {
+            announce(
+                &mut store,
+                &id,
+                if n % 4 == 0 { "failed" } else { "accepted" },
+                now - 130 + n,
+                "203.0.113.1",
+            )?;
+        }
+        store.publish(1800, &[])?;
+        store
+            .public
+            .execute("DELETE FROM observations WHERE id IN (1,116)", [])?;
+        for _ in 0..2 {
+            store.publish(1800, &[])?;
+        }
+        assert_eq!(
+            store
+                .public
+                .query_row("SELECT count(*) FROM observations", [], |row| row
+                    .get::<_, i64>(0))?,
+            130
+        );
+        let state = |s: &Store| -> Result<_> {
+            let payload: String = s
+                .public
+                .query_row("SELECT payload FROM endpoints", [], |r| r.get(0))?;
+            let feeds = s
+                .public
+                .prepare("SELECT key,payload FROM documents WHERE key LIKE 'feed:%' ORDER BY key")?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((payload, feeds))
+        };
+        let cached = state(&store)?;
+        assert_eq!(cached.1.len(), 6);
+        store.public.execute_batch("DELETE FROM publication_cache;DELETE FROM endpoint_view;DELETE FROM endpoints;DELETE FROM observations;DELETE FROM publication_meta;DELETE FROM documents;")?;
+        store.publish(1800, &[])?;
+        assert_eq!(cached, state(&store)?);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn expired_day_keeps_distinct_denominators_and_is_not_double_counted() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tracker-day-{}", rand::random::<u64>()));
+        let mut store = Store::open(&dir)?;
+        for (stage, result, reply) in [
+            ("announce", "accepted", true),
+            ("announce", "failed", false),
+            ("announce", "unknown", true),
+            ("announce", "unknown", false),
+            ("sample_announce", "accepted", true),
+        ] {
+            store.record(&Observation {
+                endpoint_id: "a".into(),
+                family: "ipv6".into(),
+                stage: stage.into(),
+                result: result.into(),
+                protocol_reply: reply,
+                observed_at: unix_now() - 8 * 86400,
+                ..Default::default()
+            })?;
+        }
+        for _ in 0..2 {
+            store.set_value("pruned_at", 0)?;
+            store.publish(1800, &[])?;
+            let totals: [i64; 4] = store.private.query_row(
+                "SELECT SUM(checks),SUM(successes),SUM(replies),SUM(reply_checks) FROM daily",
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+            )?;
+            assert_eq!(totals, [2, 1, 2, 3]);
+        }
         drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())

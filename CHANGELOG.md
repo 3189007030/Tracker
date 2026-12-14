@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0 — compact registry and independent observation scheduling
+
+- Replace registration storage with 64 sharded segmented arenas, tiered membership, per-swarm deadline scheduling and peak-aware memory reservations. Preserve expiry policy, completion semantics and the six feed rules.
+- Separate logical refusals from host pressure, bound new admissions under memory pressure and keep real sample work eligible during logical saturation. Collect sources outside the scheduler's publication loop.
+- Start with a fresh SQLite directory. Store typed observations and daily denominators, publish event and list indexes transactionally and use a bounded read-only Web index per generation.
+- Extend the offline state benchmark with repeatable mixed admission, refresh, dual-stack discovery and reclamation. See the [release ledger](docs/releases/1.4.0.md).
+
 ## 1.3.13 — expiry-index accounting candidate
 
 - Keep the 512-byte peer and 400-byte swarm admission charges.

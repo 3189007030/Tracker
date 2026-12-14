@@ -49,39 +49,28 @@ fn decode_part(raw: &[u8]) -> Result<Cow<'_, [u8]>> {
     Ok(Cow::Owned(out))
 }
 
-type QueryParam<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
-
-fn query(raw: &[u8]) -> Result<Vec<QueryParam<'_>>> {
+// Decode each component exactly once, including ignored extension parameters.
+fn query<'a>(
+    raw: &'a [u8],
+    mut visit: impl FnMut(&[u8], Cow<'a, [u8]>) -> Result<()>,
+) -> Result<()> {
     ensure!(raw.len() <= MAX_QUERY_BYTES, "query too large");
-    let mut params = Vec::new();
-    for pair in raw.split(|b| *b == b'&') {
-        if pair.is_empty() {
-            continue;
-        }
-        ensure!(params.len() < MAX_PARAMS, "too many query parameters");
+    let mut semantic = Ok(());
+    for (index, pair) in raw
+        .split(|b| *b == b'&')
+        .filter(|p| !p.is_empty())
+        .enumerate()
+    {
+        ensure!(index < MAX_PARAMS, "too many query parameters");
         let split = pair.iter().position(|b| *b == b'=').unwrap_or(pair.len());
-        let value = if split < pair.len() {
-            &pair[split + 1..]
-        } else {
-            &[]
-        };
-        params.push((decode_part(&pair[..split])?, decode_part(value)?));
+        let value = pair.get(split + 1..).unwrap_or_default();
+        let key = decode_part(&pair[..split])?;
+        let decoded = decode_part(value)?;
+        if semantic.is_ok() {
+            semantic = visit(&key, decoded);
+        }
     }
-    Ok(params)
-}
-
-fn one<'a>(params: &'a [QueryParam<'_>], key: &[u8]) -> Result<Option<&'a [u8]>> {
-    let mut matches = params
-        .iter()
-        .filter(|(k, _)| k.as_ref() == key)
-        .map(|(_, v)| v.as_ref());
-    let first = matches.next();
-    ensure!(matches.next().is_none(), "duplicate parameter");
-    Ok(first)
-}
-
-fn required<'a>(p: &'a [QueryParam<'_>], key: &[u8]) -> Result<&'a [u8]> {
-    one(p, key)?.ok_or_else(|| anyhow::anyhow!("missing required parameter"))
+    semantic
 }
 
 fn number(raw: &[u8]) -> Result<u64> {
@@ -98,24 +87,47 @@ fn hash(raw: &[u8]) -> Result<InfoHash> {
 }
 
 pub fn parse_http_announce(raw: &[u8], ip: IpAddr) -> Result<AnnounceRequest> {
-    let p = query(raw)?;
-    let info_hash = hash(required(&p, b"info_hash")?)?;
-    let peer_id = required(&p, b"peer_id")?
+    let mut fields: [Option<Cow<'_, [u8]>>; 8] = Default::default();
+    query(raw, |key, value| {
+        let index = match key {
+            b"info_hash" => 0,
+            b"peer_id" => 1,
+            b"port" => 2,
+            b"uploaded" => 3,
+            b"downloaded" => 4,
+            b"left" => 5,
+            b"event" => 6,
+            b"numwant" => 7,
+            _ => return Ok(()),
+        };
+        ensure!(
+            fields[index].replace(value).is_none(),
+            "duplicate parameter"
+        );
+        Ok(())
+    })?;
+    let required = |i: usize| {
+        fields[i]
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("missing required parameter"))
+    };
+    let info_hash = hash(required(0)?)?;
+    let peer_id = required(1)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("peer_id must be exactly 20 bytes"))?;
-    let port = u16::try_from(number(required(&p, b"port")?)?)?;
+    let port = u16::try_from(number(required(2)?)?)?;
     ensure!(port != 0, "port must be nonzero");
-    let uploaded = number(required(&p, b"uploaded")?)?;
-    let downloaded = number(required(&p, b"downloaded")?)?;
-    let left = number(required(&p, b"left")?)?;
-    let event = match one(&p, b"event")? {
+    let uploaded = number(required(3)?)?;
+    let downloaded = number(required(4)?)?;
+    let left = number(required(5)?)?;
+    let event = match fields[6].as_deref() {
         None | Some(b"") => AnnounceEvent::None,
         Some(b"started") => AnnounceEvent::Started,
         Some(b"completed") => AnnounceEvent::Completed,
         Some(b"stopped") => AnnounceEvent::Stopped,
         _ => bail!("invalid announce event"),
     };
-    let numwant = match one(&p, b"numwant")? {
+    let numwant = match fields[7].as_deref() {
         None | Some(b"-1") => 50,
         Some(v) => number(v)?.min(MAX_NUMWANT as u64) as usize,
     };
@@ -133,12 +145,14 @@ pub fn parse_http_announce(raw: &[u8], ip: IpAddr) -> Result<AnnounceRequest> {
 }
 
 pub fn parse_http_scrape(raw: &[u8]) -> Result<Vec<InfoHash>> {
-    let p = query(raw)?;
     let mut hashes = Vec::new();
-    for (_, value) in p.iter().filter(|(k, _)| k.as_ref() == b"info_hash") {
-        ensure!(hashes.len() < MAX_SCRAPE_HASHES, "too many scrape hashes");
-        hashes.push(hash(value)?);
-    }
+    query(raw, |key, value| {
+        if key == b"info_hash" {
+            ensure!(hashes.len() < MAX_SCRAPE_HASHES, "too many scrape hashes");
+            hashes.push(hash(&value)?);
+        }
+        Ok(())
+    })?;
     ensure!(!hashes.is_empty(), "scrape requires info_hash");
     Ok(hashes)
 }

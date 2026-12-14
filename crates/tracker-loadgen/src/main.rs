@@ -49,6 +49,8 @@ enum Workload {
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 enum StateWorkload {
     Baseline,
+    /// Deterministic blocks of 200 peers across 105 swarms; no network.
+    Mixed,
     Scatter,
     Churn,
 }
@@ -67,7 +69,7 @@ struct Args {
     /// Run an isolated in-process logical-time state benchmark; no network traffic.
     #[arg(long)]
     state_bench: bool,
-    /// Baseline, scattered-deadline admission, or sequential churn; no network.
+    /// Baseline, mixed, scattered-deadline admission, or sequential churn; no network.
     #[arg(long, value_enum, default_value_t = StateWorkload::Baseline)]
     state_workload: StateWorkload,
     #[arg(long, default_value_t = 10_000)]
@@ -157,18 +159,23 @@ impl Args {
     fn validate(&self) -> Result<()> {
         if self.state_bench || self.mode == Mode::StateBench {
             ensure!(
-                (1..=2_000_000).contains(&self.state_count),
-                "state-count must be 1..2000000"
+                (1..=8_000_000).contains(&self.state_count),
+                "state-count must be 1..8000000"
             );
             ensure!(
-                (1..=2_000_000).contains(&self.unique_hashes),
-                "unique-hashes must be 1..2000000"
+                (1..=8_000_000).contains(&self.unique_hashes),
+                "unique-hashes must be 1..8000000"
             );
             ensure!(
                 (64..=1400).contains(&self.state_memory_mib),
                 "state-memory-mib must be 64..1400"
             );
-            if self.state_workload != StateWorkload::Churn {
+            if self.state_workload == StateWorkload::Mixed {
+                ensure!(
+                    self.state_count.is_multiple_of(200),
+                    "mixed needs a multiple of 200 peers"
+                );
+            } else if self.state_workload != StateWorkload::Churn {
                 ensure!(
                     self.state_count.div_ceil(self.unique_hashes as usize) <= 10_000,
                     "state benchmark exceeds 10000 peers per swarm"
@@ -1695,6 +1702,8 @@ struct StateBenchReport {
     sampled_p95_micros: Option<u64>,
     sampled_p99_micros: Option<u64>,
     engine_stats_before_cleanup: swarm_engine::EngineStats,
+    mixed_refreshes: usize,
+    mixed_returned_peers: usize,
     rss_before_cleanup_kib: Option<u64>,
     peak_rss_kib: Option<u64>,
     rss_sample_every_operations: u64,
@@ -1709,35 +1718,64 @@ struct StateBenchReport {
     engine_stats_after_cleanup: swarm_engine::EngineStats,
 }
 
+// 80 singles, 20 pairs, four groups of five and one group of sixty.
+// Interleave groups across blocks to spread the timestamps of their members.
+fn mixed_hash(index: usize, blocks: usize) -> u64 {
+    let slot = index / blocks;
+    let group = match slot {
+        0..80 => slot,
+        80..120 => 80 + (slot - 80) % 20,
+        120..140 => 100 + (slot - 120) % 4,
+        _ => 104,
+    };
+    (105 * (index % blocks) + group) as u64
+}
+
 fn state_bench_data(args: &Args) -> Result<StateBenchReport> {
     use bt_protocol::{AnnounceEvent, AnnounceRequest};
     use swarm_engine::{EngineConfig, SwarmEngine};
-    let requested_swarms = args.unique_hashes.min(args.state_count as u64) as usize;
+    let mixed = args.state_workload == StateWorkload::Mixed;
+    let blocks = args.state_count / 200;
+    let requested_swarms = if mixed {
+        blocks * 105
+    } else {
+        args.unique_hashes.min(args.state_count as u64) as usize
+    };
     let config = EngineConfig {
         max_peers: args.state_count.saturating_add(2),
         max_swarms: requested_swarms.saturating_add(1),
-        max_peers_per_swarm: args
-            .state_count
-            .div_ceil(requested_swarms)
-            .saturating_add(2),
+        max_peers_per_swarm: if mixed {
+            62
+        } else {
+            args.state_count
+                .div_ceil(requested_swarms)
+                .saturating_add(2)
+        },
         memory_budget_bytes: args.state_memory_mib * 1024 * 1024,
         allow_private_ips: true,
         ..EngineConfig::default()
     };
     let engine = SwarmEngine::new(config);
-    let seed = rand::random::<[u8; 16]>();
+    let seed = *b"tracker-bench-v1";
     let mut announce_samples_micros = Vec::with_capacity(args.state_count.div_ceil(100));
     let started = std::time::Instant::now();
     let mut accepted = 0_usize;
     let mut stop_reason = None;
     let mut sampled_max_rss = process_rss_kib("VmRSS:");
-    let scatter = args.state_workload == StateWorkload::Scatter;
+    let scatter = mixed || args.state_workload == StateWorkload::Scatter;
     let mut admission_end = 1_u64;
     let mut last_attempt = 1_u64;
     for index in 0..args.state_count {
         let address = 0x0a00_0001_u32 + index as u32;
         let peer_in_swarm = index / requested_swarms;
-        let ip = if scatter && !peer_in_swarm.is_multiple_of(2) {
+        let hash_id = if mixed {
+            mixed_hash(index, blocks)
+        } else {
+            (index % requested_swarms) as u64
+        };
+        let ip = if (mixed && index.is_multiple_of(4))
+            || (!mixed && scatter && !peer_in_swarm.is_multiple_of(2))
+        {
             IpAddr::V6(Ipv6Addr::from(
                 u128::from(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0)) + index as u128 + 1,
             ))
@@ -1745,21 +1783,23 @@ fn state_bench_data(args: &Args) -> Result<StateBenchReport> {
             IpAddr::V4(Ipv4Addr::from(address))
         };
         let request = AnnounceRequest {
-            info_hash: hash_from(&seed, (index % requested_swarms) as u64, 0, 0),
+            info_hash: hash_from(&seed, hash_id, 0, 0),
             peer_id: hash_from(&seed, index as u64, 1, 0),
             ip,
             port: 20_000,
             uploaded: 0,
             downloaded: 0,
-            left: if scatter && (peer_in_swarm / 2).is_multiple_of(2) {
+            left: if (mixed && index.is_multiple_of(3))
+                || (!mixed && scatter && (peer_in_swarm / 2).is_multiple_of(2))
+            {
                 0
             } else {
                 1
             },
             event: AnnounceEvent::Started,
-            numwant: 0,
+            numwant: if mixed { 50 } else { 0 },
         };
-        let sample_start = if index % 100 == 0 {
+        let sample_start = if index % 100 == (index / 100) % 100 {
             Some(std::time::Instant::now())
         } else {
             None
@@ -1793,6 +1833,55 @@ fn state_bench_data(args: &Args) -> Result<StateBenchReport> {
     let resident_before_cleanup = process_rss_kib("VmRSS:");
     let peak_resident = process_rss_kib("VmHWM:");
     let at_capacity = engine.stats();
+    // Measure retention and check returned peers after the comparable admission phase.
+    // Do not touch the single-member group used by the delayed observation below.
+    let mut mixed_refreshes = 0;
+    let mut mixed_returned_peers = 0;
+    if mixed && accepted == args.state_count {
+        let count = accepted.min(100_000);
+        for sequence in 0..count {
+            let index = 140 * blocks + (sequence * 7919) % (60 * blocks);
+            let ip = if index.is_multiple_of(4) {
+                IpAddr::V6(Ipv6Addr::from((0xfd00_u128 << 112) + index as u128 + 1))
+            } else {
+                IpAddr::V4(Ipv4Addr::from(0x0a00_0001_u32 + index as u32))
+            };
+            let request = AnnounceRequest {
+                info_hash: hash_from(&seed, mixed_hash(index, blocks), 0, 0),
+                peer_id: hash_from(&seed, index as u64, 1, 0),
+                ip,
+                port: 20_000,
+                uploaded: 0,
+                downloaded: 0,
+                left: u64::from(!index.is_multiple_of(3)),
+                event: AnnounceEvent::None,
+                numwant: 50,
+            };
+            let udp = sequence.is_multiple_of(2);
+            let reply = if udp {
+                engine.announce_udp(&request, last_attempt)
+            } else {
+                engine.announce(&request, last_attempt)
+            }?;
+            ensure!(
+                reply.peers.len() <= 50
+                    && reply
+                        .peers
+                        .iter()
+                        .all(|p| p.ip() != ip && (!udp || p.is_ipv4() == ip.is_ipv4())),
+                "invalid mixed discovery"
+            );
+            if !udp {
+                ensure!(!reply.peers.is_empty(), "missing mixed discovery");
+            }
+            mixed_refreshes += 1;
+            mixed_returned_peers += reply.peers.len();
+        }
+        ensure!(
+            engine.stats().peers == accepted && engine.stats().swarms == requested_swarms,
+            "refresh changed mixed shape"
+        );
+    }
     let original_hash = hash_from(&seed, 0, 0, 0);
     let test = AnnounceRequest {
         info_hash: original_hash,
@@ -1845,7 +1934,13 @@ fn state_bench_data(args: &Args) -> Result<StateBenchReport> {
     }
     Ok(StateBenchReport {
         kind: "state_benchmark",
-        state_workload: if scatter { "scatter" } else { "baseline" },
+        state_workload: if mixed {
+            "mixed"
+        } else if scatter {
+            "scatter"
+        } else {
+            "baseline"
+        },
         network_used: false,
         qualification: "in-process logical-time admission; not end-to-end tracker throughput or an S1 capacity guarantee",
         logical_admission_start_seconds: 1,
@@ -1865,10 +1960,12 @@ fn state_bench_data(args: &Args) -> Result<StateBenchReport> {
             .map(|sample| sample.div_ceil(1_000)),
         sampled_p99_ms_upper_bound: sample_percentile(&announce_samples_micros, 99)
             .map(|sample| sample.div_ceil(1_000)),
-        histogram_note: "nearest-rank over every 100th in-process admission; rounded up to milliseconds; not network latency",
+        histogram_note: "nearest-rank over one in-process admission per 100, rotating offset; rounded up to milliseconds; not network latency",
         sampled_p95_micros: sample_percentile(&announce_samples_micros, 95),
         sampled_p99_micros: sample_percentile(&announce_samples_micros, 99),
         engine_stats_before_cleanup: at_capacity,
+        mixed_refreshes,
+        mixed_returned_peers,
         rss_before_cleanup_kib: resident_before_cleanup,
         peak_rss_kib: peak_resident,
         rss_sample_every_operations: 1000,
@@ -2060,7 +2157,7 @@ fn state_churn_data(args: &Args) -> Result<serde_json::Value> {
 
 fn state_bench(args: &Args) -> Result<()> {
     let report = match args.state_workload {
-        StateWorkload::Baseline | StateWorkload::Scatter => {
+        StateWorkload::Baseline | StateWorkload::Scatter | StateWorkload::Mixed => {
             serde_json::to_value(state_bench_data(args)?)?
         }
         StateWorkload::Churn => state_churn_data(args)?,
@@ -2524,6 +2621,33 @@ mod tests {
         assert!(matches!(result, Err(RunError::Transport)));
         assert_eq!(status, None);
         mock.await.unwrap();
+    }
+
+    #[test]
+    fn mixed_shape_is_exact_and_reclaims_all_state() {
+        let mut sizes = [0; 105];
+        for i in 0..200 {
+            sizes[mixed_hash(i, 1) as usize] += 1;
+        }
+        for (size, count) in [(1, 80), (2, 20), (5, 4), (60, 1)] {
+            assert_eq!(sizes.iter().filter(|&&n| n == size).count(), count);
+        }
+        let mut args = Args::try_parse_from([
+            "tracker-loadgen",
+            "--state-bench",
+            "--state-workload",
+            "mixed",
+            "--state-count",
+            "2000",
+        ])
+        .unwrap();
+        args.validate().unwrap();
+        let report = state_bench_data(&args).unwrap();
+        assert_eq!(report.accepted, 2000);
+        assert_eq!(report.engine_stats_before_cleanup.swarms, 1050);
+        assert_eq!(report.engine_stats_after_cleanup.peers, 0);
+        args.state_count = 201;
+        assert!(args.validate().is_err());
     }
 
     #[test]

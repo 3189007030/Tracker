@@ -1,4 +1,5 @@
 //! Stateless protocol adapters around one shared, sharded, volatile registry.
+mod resource;
 use anyhow::{Context, Result};
 use axum::{
     Router,
@@ -62,7 +63,7 @@ impl Default for Settings {
             http: "127.0.0.1:8081".parse().unwrap(),
             udp_v4: "0.0.0.0:6969".parse().unwrap(),
             udp_v6: "[::]:6969".parse().unwrap(),
-            max_peers: 2_000_000,
+            max_peers: 3_500_000,
             max_swarms: 2_000_000,
             max_peers_per_swarm: 10_000,
             memory_budget_mib: 1024,
@@ -272,9 +273,17 @@ struct App {
     started: Instant,
     http_slots: Arc<Semaphore>,
     maintenance_at: AtomicU64,
+    signals: resource::Signals,
     pressure_until: AtomicU64,
 }
 impl App {
+    fn tick(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+    fn http_congested(&self) -> bool {
+        self.http_slots.available_permits().saturating_mul(100) < self.settings.http_concurrency
+    }
+
     fn engine_failure(&self, error: &EngineError) {
         self.counters
             .failures
@@ -338,7 +347,7 @@ impl App {
                 | EngineError::Busy
         ) {
             self.pressure_until
-                .fetch_max(now().saturating_add(60), Ordering::Relaxed);
+                .fetch_max(self.tick().saturating_add(60), Ordering::Relaxed);
         }
     }
 }
@@ -451,7 +460,7 @@ async fn announce(
         .requests
         .http_announces
         .fetch_add(1, Ordering::Relaxed);
-    let Ok(_slot) = app.http_slots.clone().try_acquire_owned() else {
+    let Ok(_slot) = app.http_slots.try_acquire() else {
         app.counters
             .requests
             .http_busy
@@ -468,7 +477,7 @@ async fn announce(
         return failure("query too large");
     }
     match parse_http_announce(raw, ip) {
-        Ok(request) => match app.engine.announce(&request, now()) {
+        Ok(request) => match app.engine.announce(&request, app.tick()) {
             Ok(reply) => {
                 app.accepted_announce(&request);
                 let mut body = Vec::with_capacity(256);
@@ -497,7 +506,7 @@ async fn scrape(
         return no_store(Vec::new(), StatusCode::OK);
     }
     let _timer = ServiceTimer::new(&app.counters.service);
-    let Ok(_slot) = app.http_slots.clone().try_acquire_owned() else {
+    let Ok(_slot) = app.http_slots.try_acquire() else {
         app.counters
             .requests
             .http_busy
@@ -518,7 +527,7 @@ async fn scrape(
                 .requests
                 .scrapes
                 .fetch_add(1, Ordering::Relaxed);
-            match app.engine.scrape(&hashes, now()) {
+            match app.engine.scrape(&hashes, app.tick()) {
                 Ok(entries) => {
                     let mut body = Vec::with_capacity(32 + entries.len() * 96);
                     encode_http_scrape_into(&mut body, &entries);
@@ -563,7 +572,7 @@ async fn stats(State(app): State<Arc<App>>) -> Response {
         app.settings.memory_budget_mib * 1024 * 1024,
         app.http_slots.available_permits(),
         app.settings.http_concurrency,
-        now() < get(&app.pressure_until),
+        app.tick() < get(&app.pressure_until),
     );
     json_no_store(json!({
         "version": tracker_model::VERSION,
@@ -572,7 +581,7 @@ async fn stats(State(app): State<Arc<App>>) -> Response {
         "volatile": true,
         "engine": engine,
         "rss_bytes": rss_bytes(),
-        "pressure": {"active": reason != "none", "reason": reason},
+        "pressure": app.signals.pressure(reason,app.http_congested()),
         "requests": {
             "http_announces": get(&c.requests.http_announces),
             "udp_connects": get(&c.udp.connects),
@@ -623,6 +632,15 @@ async fn ready(State(app): State<Arc<App>>) -> Response {
         status,
     )
 }
+async fn resources(
+    State(app): State<Arc<App>>,
+    ConnectInfo(source): ConnectInfo<SocketAddr>,
+) -> Response {
+    if !source.ip().is_loopback() {
+        return no_store(Vec::new(), StatusCode::NOT_FOUND);
+    }
+    json_no_store(app.signals.diagnostics())
+}
 async fn metrics(State(app): State<Arc<App>>) -> String {
     let mut s = format!(
         "tracker_uptime_seconds {}\ntracker_accepted_announces_total {}\ntracker_business_failures_total {}\ntracker_udp_connects_total {}\ntracker_rate_limited_total {}\n",
@@ -635,6 +653,10 @@ async fn metrics(State(app): State<Arc<App>>) -> String {
     if let Some(rss) = rss_bytes() {
         s.push_str(&format!("tracker_rss_bytes {rss}\n"));
     }
+    s.push_str(&format!(
+        "tracker_capacity_rejection_ppm_5m {}\n",
+        app.signals.ppm()
+    ));
     let diagnostics = app.counters.diagnostics();
     if let Some(values) = diagnostics.as_object() {
         for (key, value) in values {
@@ -724,7 +746,7 @@ async fn udp_loop(socket: UdpSocket, app: Arc<App>) -> Result<()> {
                     continue;
                 } else {
                     app.counters.udp.announces.fetch_add(1, Ordering::Relaxed);
-                    match app.engine.announce(&request, time) {
+                    match app.engine.announce_udp(&request, app.tick()) {
                         Ok(response) => {
                             app.accepted_announce(&request);
                             serialize_udp_announce_into(
@@ -758,7 +780,7 @@ async fn udp_loop(socket: UdpSocket, app: Arc<App>) -> Result<()> {
                         .requests
                         .scrapes
                         .fetch_add(1, Ordering::Relaxed);
-                    match app.engine.scrape(&hashes, time) {
+                    match app.engine.scrape(&hashes, app.tick()) {
                         Ok(entries) => {
                             serialize_udp_scrape_into(&mut reply, transaction_id, &entries)
                         }
@@ -860,12 +882,25 @@ async fn main() -> Result<()> {
         http_slots: Arc::new(Semaphore::new(settings.http_concurrency)),
         settings: settings.clone(),
         maintenance_at: AtomicU64::new(now()),
+        signals: resource::Signals::default(),
         pressure_until: AtomicU64::new(0),
     });
     let v4 = bind_udp(settings.udp_v4).context("bind UDP IPv4")?;
     let v6 = bind_udp(settings.udp_v6).context("bind UDP IPv6")?;
     let mut udp4 = tokio::spawn(udp_loop(v4, app.clone()));
     let mut udp6 = tokio::spawn(udp_loop(v6, app.clone()));
+    let _resources = {
+        let app = app.clone();
+        tokio::task::spawn(async move {
+            let mut watch = resource::Watch::default();
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                watch.sample(&app);
+            }
+        })
+    };
     let mut maintenance = {
         let app = app.clone();
         tokio::spawn(async move {
@@ -874,7 +909,7 @@ async fn main() -> Result<()> {
                 tick.tick().await;
                 let started = Instant::now();
                 app.engine
-                    .maintenance(now(), app.settings.maintenance_budget);
+                    .maintenance(app.tick(), app.settings.maintenance_budget);
                 let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 app.counters
                     .maintenance
@@ -897,6 +932,7 @@ async fn main() -> Result<()> {
         .route("/scrape", get(scrape))
         .route("/stats.json", get(stats))
         .route("/stats", get(stats))
+        .route("/internal/resources", get(resources))
         .route("/metrics", get(metrics))
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
@@ -938,6 +974,7 @@ mod tests {
             started: Instant::now(),
             http_slots: Arc::new(Semaphore::new(16)),
             maintenance_at: AtomicU64::new(now()),
+            signals: resource::Signals::default(),
             pressure_until: AtomicU64::new(0),
         })
     }

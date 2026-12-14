@@ -1916,3 +1916,182 @@ fn block_body<'a>(css: &'a str, marker: &str) -> &'a str {
     }
     panic!("style.css has an unbalanced block after {marker}");
 }
+
+// Build the publisher's compact projection locally so the same fixture can exercise
+// a legacy database, a migration with no generation, and a completed publication.
+fn publish_index(db: &Connection, generation: i64) {
+    db.execute_batch(tracker_model::LIST_SCHEMA).unwrap();
+    db.execute_batch(
+        "DELETE FROM endpoint_view;
+         INSERT INTO endpoint_view(id,url,protocol,service_id,rate,samples,latency,alias_of,
+                                   standard,best,all_eligible,first_seen,baseline)
+         SELECT id,url,json_extract(payload,'$.protocol'),service_id,
+                json_extract(payload,'$.evidence.success_rate_24h'),
+                json_extract(payload,'$.evidence.sample_count_7d'),
+                json_extract(payload,'$.evidence.median_latency_ms'),
+                json_extract(payload,'$.alias_of'),0,0,0,first_seen,baseline FROM endpoints;",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO publication_meta(k,v) VALUES('generation',?1)",
+        [generation],
+    )
+    .unwrap();
+}
+
+#[test]
+fn generation_index_matches_legacy_sort_search_and_clamped_pages() {
+    use crate::store::Filters;
+
+    let dir = TempDir::new().unwrap();
+    fixture(dir.path());
+    let db = Connection::open(dir.path().join("public.sqlite3")).unwrap();
+    for (id, protocol, rate, samples, latency) in [
+        ("z", "https", Some(1.0), 4, Some(20.0)),
+        ("b", "https", Some(1.0), 4, Some(10.0)),
+        ("A", "https", Some(1.0), 4, Some(10.0)),
+        ("c", "udp", Some(1.0), 5, None),
+        ("d", "http", None, 6, Some(5.0)),
+    ] {
+        add_endpoint(
+            &db,
+            &Endpoint {
+                id: id.into(),
+                url: format!("{protocol}://{id}.example.org/announce"),
+                protocol: protocol.into(),
+                service_id: "one_service".into(),
+                evidence: Evidence {
+                    success_rate_24h: rate,
+                    sample_count_7d: samples,
+                    median_latency_ms: latency,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+    let store = PublicStore::new(dir.path());
+    let now = tracker_model::unix_now();
+    let pages = || {
+        [
+            ("", "", 1, 100),
+            ("", "", 999, 4),
+            ("EXAMPLE", "https", 2, 2),
+            ("_", "", 1, 10),
+            ("%", "", 1, 10),
+            ("", "udp", 2, 1),
+        ]
+        .map(|(query, protocol, page, limit)| {
+            let filters = Filters {
+                query: query.into(),
+                protocol: protocol.into(),
+                page,
+                limit,
+            };
+            serde_json::to_value(store.page(filters, now).unwrap()).unwrap()
+        })
+    };
+    let legacy = pages();
+    assert_eq!(legacy[0]["total"], 6);
+    assert_eq!(legacy[0]["items"][0]["id"], "c");
+    assert_eq!(legacy[0]["items"][1]["id"], "A");
+    assert_eq!(legacy[1]["page"], 2);
+    publish_index(&db, 1);
+    assert_eq!(pages(), legacy);
+    db.execute("DELETE FROM publication_meta WHERE k='generation'", [])
+        .unwrap();
+    db.execute("DELETE FROM endpoint_view", []).unwrap();
+    assert_eq!(pages(), legacy);
+}
+
+#[test]
+fn generation_reloads_without_clock_change_and_family_ttl_is_live() {
+    use crate::store::{Filters, snapshot_fresh};
+
+    let dir = TempDir::new().unwrap();
+    fixture(dir.path());
+    let db = Connection::open(dir.path().join("public.sqlite3")).unwrap();
+    publish_index(&db, 41);
+    let store = PublicStore::new(dir.path());
+    let now: i64 = db
+        .query_row(
+            "SELECT updated_at FROM documents WHERE key='overview'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let first = store.page(Filters::default(), now + 60).unwrap();
+    assert_eq!(first.items[0].families[0].state, "failure");
+    let next = store.clone().page(Filters::default(), now + 61).unwrap();
+    assert_eq!(next.items[0].families[0].state, "stale");
+    assert!(snapshot_fresh(now, now + 600));
+    assert!(!snapshot_fresh(now, now + 601));
+    assert!(!snapshot_fresh(now + 1, now));
+    db.execute_batch(
+        "BEGIN;
+         DELETE FROM endpoints;
+         DELETE FROM endpoint_view;
+         UPDATE publication_meta SET v=42 WHERE k='generation';
+         COMMIT;",
+    )
+    .unwrap();
+    let empty = store.page(Filters::default(), now + 61).unwrap();
+    assert_eq!(empty.total, Some(0));
+    assert!(empty.has_snapshot);
+    assert!(empty.items.is_empty());
+}
+
+#[tokio::test]
+async fn projected_ip_search_keeps_aliases_private_and_preserves_cache_headers() {
+    let dir = TempDir::new().unwrap();
+    fixture(dir.path());
+    let db = Connection::open(dir.path().join("public.sqlite3")).unwrap();
+    add_endpoint(
+        &db,
+        &Endpoint {
+            id: "alias_ip".into(),
+            protocol: "https".into(),
+            url: "https://[2606:4700:4700::1111]/announce".into(),
+            alias_of: Some("example_id".into()),
+            service_id: "tracker.example.org".into(),
+            ..Default::default()
+        },
+    );
+    publish_index(&db, 1);
+    db.execute(
+        "UPDATE endpoint_view SET ipv4='93.184.216.34' WHERE id='example_id'",
+        [],
+    )
+    .unwrap();
+    let router = app(dir.path().to_path_buf());
+    for q in ["93.184.216.34", "%5B2606:4700:4700:0:0:0:0:1111%5D"] {
+        let uri = format!("/api/v1/trackers?q={q}&protocol=https");
+        let (status, headers, body) = get(&router, &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            "public, max-age=15, s-maxage=30"
+        );
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["total"], 1);
+        assert_eq!(value["items"][0]["id"], "example_id");
+        assert!(!body.contains("alias_ip"));
+        assert!(!body.contains("matched_ip"));
+        assert!(!body.contains("passkey"));
+        let uri = format!("/trackers/partial?lang=en&q={q}");
+        let (_, headers, html) = get(&router, &uri).await;
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(html.contains("target-ip-match"));
+    }
+    db.execute_batch(
+        "DROP TABLE endpoint_view;
+         CREATE TABLE endpoint_view(id TEXT PRIMARY KEY);
+         UPDATE publication_meta SET v=2 WHERE k='generation';",
+    )
+    .unwrap();
+    let (status, headers, body) = get(&router, "/api/v1/trackers").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert!(body.contains("public_snapshot_unavailable"));
+    assert_eq!(get(&router, "/trackers.json").await.0, StatusCode::OK);
+}

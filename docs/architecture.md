@@ -6,7 +6,7 @@ This page describes the request, evidence and publication paths and operating bo
 
 Nginx terminates HTTP/HTTPS and overwrites the trusted client-address header. The Rust HTTP listener is loopback-only. The UDP listener independently validates an unpredictable source-bound connection cookie. Both adapters use the same in-process sharded registry.
 
-The registry stores only live resource registrations and bounded indexes. Each registration has an expiry timer; maintenance runs incrementally. Capacity refusal is explicit. Neither a successful HTTP status nor a liveness response establishes accepted announces under pressure.
+The registry stores only live resource registrations and bounded indexes. The 64 shards own segmented arenas with local 32-bit IDs. Groups hold up to four IDs inline, up to 32 in a single buffer, then use indexed membership, sampling pools and a deadline heap. An ordered wheel schedules only the earliest deadline per group. Monotonic time drives expiry. Maintenance rotates the starting shard and releases its lock at least every 64 removals. Allocations reserve replacement and old storage together until a successful swap. The byte budget covers engine buffers. RSS, allocator retention, sockets and SQLite require separate monitoring. Capacity refusal is explicit. Neither a successful HTTP status nor a liveness response establishes accepted announces under pressure.
 
 The scrape completion counter is in-memory and lasts only while the swarm remains resident. It counts client-reported completed events, at most once for the same active endpoint and peer ID, not independently verified downloads. Removing or expiring the final peer discards the swarm counter; restart also resets it, and a later registration may count again.
 
@@ -22,11 +22,13 @@ The home page reads the latest published minute record for native peers, swarms 
 
 Health checks, peer verification and metadata collection share the observatory's bounded network budget. Request intervals and Retry-After remain upstream constraints. A locally deferred operation does not become a remote failure.
 
-The native process publishes a coarse resource-pressure flag through its existing loopback statistics endpoint. Background observation uses short, size-bounded local requests with proxies and redirects disabled. The observatory pauses new noncritical sampling and metadata work when pressured or unable to read that signal; health checks continue under their normal limits. Already-running work has its existing deadline; this is asynchronous cooperation rather than an instantaneous preemption guarantee. It uses no host-CPU percentage controller. External measurement slots are separate from the small loopback control request.
+The native service samples host memory, cgroup high-water usage and CPU/IO stall signals every five seconds. The loopback pressure signal distinguishes logical capacity, host warning, critical memory, HTTP contention and missing telemetry. A full minute above the recovery threshold clears the memory latch. Critical or missing memory telemetry blocks new registrations, while existing peers may refresh and stop.
+
+The observatory samples this signal independently. One source worker can remain in flight while health checks and publication advance. At most four external slots are scheduled. Logical saturation retains one real-sample slot and periodic ghost checks. Host warning defers source collection but still permits a real sample. Critical, congested or unknown conditions retain only health and local publication. In-flight work keeps its original deadlines. Real attempts and handshakes have separate persisted alert clocks.
 
 ## Publication
 
-Detailed observations retain seven days; daily summaries retain ninety. Feeds use endpoint-specific evidence and all explicitly advertised address families, with one eligible endpoint per configured service. Shared IP addresses do not prove shared tracker identity.
+Private typed events feed an append cursor and a rolling 64-row repair scan. The public transaction commits its cursor, generation, overview, typed list projection, feeds and sanitized events together. Endpoint cache keys include evidence revisions and time boundaries. A read-only Web transaction pins the generation and page payloads. Compact indexes share 16 MiB across two generations and fall back to an ordered scan when too large. Detailed observations retain seven days; daily summaries retain ninety. Feeds use endpoint-specific evidence and all explicitly advertised address families, with one eligible endpoint per configured service. Shared IP addresses do not prove shared tracker identity.
 
 Unknown values are null. The system has no composite score. Definitions and policy defaults are versioned with the source; warmup evidence is never fabricated.
 

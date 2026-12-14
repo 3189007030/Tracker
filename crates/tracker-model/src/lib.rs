@@ -3,6 +3,25 @@ use serde::{Deserialize, Serialize};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PUBLIC_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS endpoints(id TEXT PRIMARY KEY, service_id TEXT NOT NULL, url TEXT NOT NULL, first_seen INTEGER NOT NULL, baseline INTEGER NOT NULL, updated_at INTEGER NOT NULL, payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS endpoints_service ON endpoints(service_id); CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY, endpoint_id TEXT NOT NULL, observed_at INTEGER NOT NULL, family TEXT NOT NULL, payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS observations_endpoint_time ON observations(endpoint_id,observed_at); CREATE TABLE IF NOT EXISTS documents(key TEXT PRIMARY KEY,payload TEXT NOT NULL,updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS stats_history(bucket INTEGER PRIMARY KEY,instance TEXT NOT NULL,payload TEXT NOT NULL);";
+/// A compact list projection. Updated atomically with the public snapshot.
+pub const LIST_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS endpoint_view(
+ id TEXT PRIMARY KEY, url TEXT NOT NULL, protocol TEXT NOT NULL, service_id TEXT NOT NULL,
+ rate REAL, samples INTEGER NOT NULL, latency REAL, alias_of TEXT, ipv4 TEXT, ipv6 TEXT,
+ standard INTEGER NOT NULL, best INTEGER NOT NULL, all_eligible INTEGER NOT NULL,
+ next4 INTEGER, next6 INTEGER, first_seen INTEGER NOT NULL, baseline INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS endpoint_rank ON endpoint_view(
+ (alias_of IS NULL), COALESCE(rate,-1.0) DESC, COALESCE(samples,0) DESC,
+ COALESCE(latency,1.0e99), url COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS endpoint_v4 ON endpoint_view(ipv4) WHERE ipv4 IS NOT NULL;
+CREATE INDEX IF NOT EXISTS endpoint_v6 ON endpoint_view(ipv6) WHERE ipv6 IS NOT NULL;
+CREATE TABLE IF NOT EXISTS publication_meta(k TEXT PRIMARY KEY,v INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS subscription_entries(
+ feed TEXT NOT NULL, position INTEGER NOT NULL, url TEXT NOT NULL,
+ PRIMARY KEY(feed,position)) WITHOUT ROWID;
+";
+
 /// Evaluates to one only for bounded, valid announce payloads.
 pub const PUBLIC_ANNOUNCE_STAGE_EXPR: &str = "CASE WHEN length(CAST(payload AS BLOB))<=4096 THEN CASE WHEN json_valid(payload) THEN CASE WHEN json_extract(payload,'$.stage')='announce' THEN 1 ELSE 0 END ELSE 0 END ELSE 0 END";
 

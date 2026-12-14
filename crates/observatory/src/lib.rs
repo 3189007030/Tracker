@@ -4,6 +4,7 @@ pub mod network;
 pub mod peer;
 pub mod pool;
 pub mod samples;
+mod scheduler;
 pub mod stats;
 pub mod store;
 
@@ -59,23 +60,27 @@ pub async fn run(config: Config, once: bool) -> Result<()> {
     std::fs::create_dir_all(&config.data_dir)?;
     let mut db = store::Store::open(&config.data_dir)?;
     db.publish(config.settings.interval_seconds, &config.settings.own_hosts)?;
-    let mut full_due = Instant::now();
-    loop {
-        let full_cycle = Instant::now() >= full_due;
-        if network::cycle(&config, &mut db, full_cycle).await.is_err() {
-            // Request errors can embed complete tracker queries. Detailed
-            // outcomes belong in the typed private/public event projections.
+    if once {
+        if network::cycle(&config, &mut db, true).await.is_err() {
             tracing::warn!("observation cycle deferred");
         }
-        db.publish(config.settings.interval_seconds, &config.settings.own_hosts)?;
-        if once {
-            return Ok(());
+        return db.publish(config.settings.interval_seconds, &config.settings.own_hosts);
+    }
+    let mut runner = network::Runner::new().await;
+    let mut clock = scheduler::Clock::default();
+    let started = Instant::now();
+    loop {
+        let full = clock.full_due(started.elapsed().as_secs());
+        if runner.turn(&config, &mut db, full).await.is_err() {
+            // Never log request errors containing complete tracker queries.
+            tracing::warn!("observation cycle deferred");
+            db.publish(config.settings.interval_seconds, &config.settings.own_hosts)?;
         }
-        if full_cycle {
-            full_due = Instant::now() + Duration::from_secs(60);
-        }
-        let health_wait = Duration::from_secs(db.health_wake_delay(unix_now())?);
-        let full_wait = full_due.saturating_duration_since(Instant::now());
-        tokio::time::sleep(health_wait.min(full_wait)).await;
+        let delay = clock.wait(
+            started.elapsed().as_secs(),
+            db.health_wake_delay(unix_now())?,
+            runner.collecting(),
+        );
+        tokio::time::sleep(Duration::from_secs(delay)).await;
     }
 }

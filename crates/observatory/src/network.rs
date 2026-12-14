@@ -1,6 +1,8 @@
 //! Bounded source discovery and per-address-family protocol observations.
 use crate::{
     Config,
+    scheduler::{self, Lane, Pressure, PressureGate, Progress, pressure_allows},
+    stats::refresh_pressure,
     store::{Store, normalize},
 };
 use anyhow::{Context, Result};
@@ -15,82 +17,17 @@ use std::{
 use tracker_model::{Observation, unix_now};
 use url::Url;
 
-/// Four bounded external measurement tasks may coexist with this one small,
-/// loopback-only control request. Unknown pressure conservatively pauses work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pressure {
-    Clear,
-    Active,
-    Unknown,
-}
-type PressureGate = std::sync::Arc<tokio::sync::RwLock<Pressure>>;
-fn pressure_from_json(body: &[u8]) -> Pressure {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return Pressure::Unknown;
-    };
-    let Some(state) = value.get("pressure") else {
-        return Pressure::Unknown;
-    };
-    match (
-        state.get("active").and_then(|v| v.as_bool()),
-        state.get("reason").and_then(|v| v.as_str()),
-    ) {
-        (Some(false), Some("none")) => Pressure::Clear,
-        (Some(true), Some("memory_admission" | "http_concurrency")) => Pressure::Active,
-        _ => Pressure::Unknown,
-    }
-}
-async fn pressure_allows(gate: &PressureGate) -> bool {
-    *gate.read().await == Pressure::Clear
-}
-async fn refresh_pressure(client: &reqwest::Client, gate: &PressureGate) {
-    let check = async {
-        let mut response = client
-            .get("http://127.0.0.1:8081/stats.json")
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if body.len() + chunk.len() > 16 * 1024 {
-                return None;
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Some(pressure_from_json(&body))
-    };
-    let state = tokio::time::timeout(Duration::from_millis(200), check)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(Pressure::Unknown);
-    *gate.write().await = state;
-}
 struct StopMonitor(tokio::task::JoinHandle<()>);
 impl Drop for StopMonitor {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
-struct AbortTask<T>(tokio::task::JoinHandle<T>);
-impl<T> Drop for AbortTask<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 #[derive(Deserialize)]
 struct Sources {
     tracker_lists: Vec<String>,
     #[serde(default)]
     seed_endpoints: Vec<String>,
-    #[serde(default)]
-    forum_api_origin: Option<String>,
-    #[serde(default)]
-    forum_navigation_roots: crate::pool::ForumNavigationRoots,
 }
 
 fn public_ip(ip: IpAddr) -> bool {
@@ -260,7 +197,11 @@ async fn source(url: &str) -> Result<(Vec<String>, Option<u64>)> {
     );
     let (client, _) = client_for(&url, None).await?.context("no source address")?;
     let mut response = client.get(url).send().await?;
-    if matches!(response.status().as_u16(), 403 | 429 | 503) {
+    if matches!(response.status().as_u16(), 403 | 429 | 503)
+        || response
+            .headers()
+            .contains_key(reqwest::header::RETRY_AFTER)
+    {
         let delay = retry_delay(
             response
                 .headers()
@@ -286,235 +227,10 @@ async fn source(url: &str) -> Result<(Vec<String>, Option<u64>)> {
         String::from_utf8(body)?
             .lines()
             .filter_map(normalize)
-            .take(100_000)
+            .take(20_000)
             .collect(),
         None,
     ))
-}
-
-async fn official_body(store: &Store, url: &Url, limit: usize) -> Result<Vec<u8>> {
-    anyhow::ensure!(
-        url.scheme() == "https"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && matches!(
-                url.host_str(),
-                Some(
-                    "cdimage.debian.org"
-                        | "releases.ubuntu.com"
-                        | "torrent.fedoraproject.org"
-                        | "archlinux.org"
-                )
-            ),
-        "not an allowed official source"
-    );
-    let host = format!("source:{}", url.host_str().unwrap_or_default());
-    anyhow::ensure!(!store.paused(&host, unix_now())?, "source paused");
-    let (client, _) = client_for(url, None)
-        .await?
-        .context("no official source address")?;
-    let mut response = client.get(url.clone()).send().await?;
-    if matches!(response.status().as_u16(), 403 | 429 | 503) {
-        let delay = retry_delay(
-            response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|x| x.to_str().ok()),
-            std::time::SystemTime::now(),
-        );
-        store.pause(&host, deadline(unix_now(), delay))?;
-        anyhow::bail!("source deferred");
-    }
-    anyhow::ensure!(
-        response.status().is_success(),
-        "source returned non-success"
-    );
-    let mut out = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        anyhow::ensure!(
-            out.len() + chunk.len() <= limit,
-            "official response too large"
-        );
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
-}
-fn official_sample_link(source: &str, root: &Url, fragment: &str) -> Option<Url> {
-    let link = root.join(fragment).ok()?;
-    if link.scheme() != "https"
-        || link.host_str() != root.host_str()
-        || link.query().is_some()
-        || link.fragment().is_some()
-    {
-        return None;
-    }
-    if link.path().ends_with(".torrent")
-        || (source == "arch"
-            && link.path().starts_with("/releng/releases/")
-            && link.path().ends_with("/torrent/"))
-    {
-        Some(link)
-    } else {
-        None
-    }
-}
-fn fedora_torrent_name(name: &str) -> bool {
-    name.len() <= 200
-        && name.ends_with(".torrent")
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-}
-async fn collect_samples(store: &Store, start: usize, gate: &PressureGate) -> bool {
-    let roots = [
-        (
-            "debian",
-            "https://cdimage.debian.org/debian-cd/current/amd64/bt-cd/",
-        ),
-        ("ubuntu", "https://releases.ubuntu.com/"),
-        ("fedora", "https://torrent.fedoraproject.org/torrents.json"),
-        ("arch", "https://archlinux.org/download/"),
-    ];
-    let mut complete = true;
-    for offset in 0..roots.len() {
-        if !pressure_allows(gate).await {
-            return false;
-        }
-        let (source, root) = roots[(start + offset) % roots.len()];
-        let Ok(root) = Url::parse(root) else {
-            complete = false;
-            continue;
-        };
-        if source == "fedora" {
-            if let Ok(body) = official_body(store, &root, 2 * 1024 * 1024).await
-                && let Ok(serde_json::Value::Array(releases)) = serde_json::from_slice(&body)
-            {
-                let mut found = 0usize;
-                for release in releases.iter().rev() {
-                    let Some(torrents) = release
-                        .get("torrents")
-                        .and_then(serde_json::Value::as_array)
-                    else {
-                        continue;
-                    };
-                    for torrent in torrents {
-                        if !pressure_allows(gate).await {
-                            return false;
-                        }
-                        let Some(name) = torrent.get("torrent").and_then(serde_json::Value::as_str)
-                        else {
-                            continue;
-                        };
-                        if !fedora_torrent_name(name) {
-                            continue;
-                        }
-                        let Ok(link) = root.join(&format!("/torrents/{name}")) else {
-                            continue;
-                        };
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        if !pressure_allows(gate).await {
-                            return false;
-                        }
-                        match official_body(store, &link, 4 * 1024 * 1024).await {
-                            Ok(bytes) => {
-                                if let Ok(sample) = crate::samples::validate_torrent(&bytes) {
-                                    if store.save_sample(source, &sample).is_err() {
-                                        complete = false;
-                                    }
-                                    found += 1;
-                                    if found >= 4 {
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(_) => complete = false,
-                        }
-                    }
-                    if found >= 4 {
-                        break;
-                    }
-                }
-                if found == 0 {
-                    tracing::debug!(source, "no public v1 sample discovered");
-                }
-            } else {
-                complete = false;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        }
-        let mut found = 0usize;
-        let mut pages = vec![root.clone()];
-        let mut attempted = std::collections::HashSet::new();
-        while let Some(page) = pages.pop() {
-            if !pressure_allows(gate).await {
-                return false;
-            }
-            let Ok(body) = official_body(store, &page, 2 * 1024 * 1024).await else {
-                complete = false;
-                continue;
-            };
-            let text = String::from_utf8_lossy(&body);
-            let mut subpages = Vec::new();
-            for fragment in text.split(['\"', '\'']).take(2048) {
-                let Ok(link) = page.join(fragment) else {
-                    continue;
-                };
-                if link.host_str() != root.host_str()
-                    || link.query().is_some()
-                    || link.fragment().is_some()
-                {
-                    continue;
-                }
-                if official_sample_link(source, &root, link.as_str()).is_some() {
-                    if !pressure_allows(gate).await {
-                        return false;
-                    }
-                    if attempted.len() >= 32 || !attempted.insert(link.to_string()) {
-                        continue;
-                    }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    if !pressure_allows(gate).await {
-                        return false;
-                    }
-                    match official_body(store, &link, 4 * 1024 * 1024).await {
-                        Ok(bytes) => {
-                            if let Ok(sample) = crate::samples::validate_torrent(&bytes) {
-                                if store.save_sample(source, &sample).is_err() {
-                                    complete = false;
-                                }
-                                found += 1;
-                                if found >= 4 {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(_) => complete = false,
-                    }
-                } else if page == root
-                    && link.path().starts_with(root.path())
-                    && link.path() != root.path()
-                    && link.path().ends_with('/')
-                {
-                    subpages.push(link);
-                }
-            }
-            if found >= 4 {
-                break;
-            }
-            // At most two same-origin subdirectories; newest paths first.
-            subpages.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-            subpages.dedup();
-            pages.extend(subpages.into_iter().rev().take(2));
-        }
-        if found == 0 {
-            tracing::debug!(source, "no public v1 sample discovered");
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-    complete
 }
 
 const MAX_HEALTH_BODY: usize = 1024 * 1024;
@@ -1079,10 +795,8 @@ async fn observe_sample(
             delay = delay.max(parsed.interval);
             if !backoff {
                 request.event = AnnounceEvent::Stopped;
-                let _ = client
-                    .get(format!("{}?{}", url, encode_http_announce_query(&request)))
-                    .send()
-                    .await;
+                let stop = client.get(format!("{}?{}", url, encode_http_announce_query(&request)));
+                let _ = tokio::time::timeout(Duration::from_secs(1), stop.send()).await;
             }
             let is_ghost = crate::pool::is_ghost_hash(&sample.info_hash);
             if is_ghost && (!parsed.peers.is_empty() || parsed.has_reported_peers) {
@@ -1091,7 +805,9 @@ async fn observe_sample(
             Ok((parsed.peers, parsed.has_reported_peers))
         }
     };
-    let result = tokio::time::timeout(Duration::from_secs(20), run).await;
+    // Bound the announce separately from the eight 3s peer observations so
+    // a slow peer cannot discard an upstream deadline or a completed result.
+    let result = tokio::time::timeout(Duration::from_secs(22), run).await;
     let peers = match result {
         Ok(Ok((peers, has_reported_peers))) => {
             activity_success(&mut announce, &peers, has_reported_peers);
@@ -1119,8 +835,11 @@ async fn observe_sample(
     let mut attempted = [0usize; 2];
     let mut succeeded = [0usize; 2];
     let mut timed_out = [false; 2];
+    let mut interrupted = false;
+    let mut local_error = [false; 2];
     for peer in peers.into_iter().filter(|p| seen.insert(*p)).take(8) {
         if !pressure_allows(gate).await {
+            interrupted = true;
             break;
         }
         let family = usize::from(peer.is_ipv6());
@@ -1144,14 +863,18 @@ async fn observe_sample(
                 }
             }
             Err(e) => {
-                if e.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
+                if local_network_error(e.as_ref()) {
+                    local_error[family] = true;
+                } else if e.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
                     timed_out[family] = true;
                 }
             }
         }
     }
+    interrupted |= !pressure_allows(gate).await;
     for family in 0..2 {
-        if attempted[family] > 0 {
+        if attempted[family] > 0 && (succeeded[family] > 0 || !(interrupted || local_error[family]))
+        {
             let mut handshake = activity_event(id, family == 1, "handshake");
             handshake.result = if succeeded[family] == 0 {
                 "failed"
@@ -1233,61 +956,118 @@ fn finish_discovery(store: &Store, complete: bool, now: i64) -> Result<()> {
     Ok(())
 }
 
-async fn discover(config: &Config, store: &mut Store, gate: &PressureGate) -> Result<()> {
-    if !pressure_allows(gate).await || !begin_discovery(store, unix_now())? {
-        return Ok(());
-    }
-    let complete =
-        discovery_completed(discover_sources(config, store, gate), SOURCE_CHECK_BUDGET).await;
-    finish_discovery(store, complete, unix_now())
+// Only owned inputs cross the task boundary. The scheduler remains the sole
+// writer of the database, including host backoff and discovery checkpoints.
+#[derive(Default)]
+struct ListUpdate {
+    items: std::collections::BTreeSet<String>,
+    pauses: std::collections::HashMap<String, i64>,
+    skipped: std::collections::HashSet<String>,
+    next: usize,
+    completed: bool,
+    lists: usize,
 }
 
-async fn discover_sources(config: &Config, store: &mut Store, gate: &PressureGate) -> Result<bool> {
-    let text = std::fs::read_to_string(&config.settings.sources_file)?;
-    let sources: Sources = toml::from_str(&text)?;
-    let mut complete = true;
-    let mut urls = sources.seed_endpoints.clone();
-    store.ingest(&urls, &config.settings.service_aliases)?;
-    for s in &sources.tracker_lists {
-        if !pressure_allows(gate).await {
-            return Ok(false);
-        }
-        let host = Url::parse(s)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| format!("source:{h}")))
-            .unwrap_or_default();
-        if store.paused(&host, unix_now())? {
-            complete = false;
-            continue;
-        }
-        match source(s).await {
-            Ok((items, delay)) => {
-                urls.extend(items);
-                if let Some(seconds) = delay {
-                    store.pause(&host, deadline(unix_now(), seconds))?;
+async fn fetch_lists(
+    urls: Vec<String>,
+    start: usize,
+    gate: PressureGate,
+    mut update: ListUpdate,
+) -> ListUpdate {
+    let count = urls.len();
+    let work = async {
+        let mut complete = true;
+        for offset in 0..count {
+            if !gate.read().await.sources() {
+                return Ok(false);
+            }
+            let index = (start + offset) % count;
+            update.next = (index + 1) % count;
+            let url = &urls[index];
+            let host = source_host(url);
+            if update.skipped.contains(&host)
+                || update.pauses.get(&host).is_some_and(|at| *at > unix_now())
+            {
+                complete = false;
+                continue;
+            }
+            match source(url).await {
+                Ok((_, Some(delay))) => {
+                    update.pauses.insert(host, deadline(unix_now(), delay));
                     complete = false;
                 }
+                Ok((items, None)) => {
+                    for item in items {
+                        if update.items.len() == 20_000 {
+                            break;
+                        }
+                        update.items.insert(item);
+                    }
+                    update.lists += 1;
+                }
+                Err(_) => complete = false,
             }
-            Err(_) => {
-                tracing::warn!("tracker list deferred");
-                complete = false;
+            if offset + 1 < count {
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok(complete)
+    };
+    let completed = discovery_completed(work, SOURCE_CHECK_BUDGET).await;
+    update.completed = completed;
+    update
+}
+
+fn source_host(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|host| format!("source:{host}")))
+        .unwrap_or_default()
+}
+
+enum SourceOutput {
+    Lists(ListUpdate),
+    Pool(crate::pool::Collection),
+}
+
+type SourceTasks = tokio::task::JoinSet<Result<SourceOutput>>;
+
+fn start_lists(
+    config: &Config,
+    store: &mut Store,
+    gate: &PressureGate,
+    jobs: &mut SourceTasks,
+) -> Result<()> {
+    let text = std::fs::read_to_string(&config.settings.sources_file)?;
+    let sources: Sources = toml::from_str(&text)?;
+    store.ingest(&sources.seed_endpoints, &config.settings.service_aliases)?;
+    let urls = sources.tracker_lists;
+    let count = urls.len();
+    if count == 0 {
+        store.finish_baseline()?;
+        return finish_discovery(store, true, unix_now());
     }
-    urls.sort();
-    urls.dedup();
-    urls.truncate(20_000);
-    if !urls.is_empty() {
-        store.ingest(&urls, &config.settings.service_aliases)?;
-    }
-    let source_cursor = store
-        .value("official_source_cursor")?
+    let start = store
+        .value("tracker_list_cursor")?
         .unwrap_or(0)
-        .rem_euclid(4) as usize;
-    store.set_value("official_source_cursor", ((source_cursor + 1) % 4) as i64)?;
-    let samples_complete = collect_samples(store, source_cursor, gate).await;
-    Ok(complete && samples_complete)
+        .rem_euclid(count as i64) as usize;
+    let mut update = ListUpdate::default();
+    let now = unix_now();
+    for url in &urls {
+        let host = source_host(url);
+        if store.paused(&host, now)? {
+            // The exact pause remains in SQLite. Skip this host for this pass.
+            update.skipped.insert(host);
+        }
+    }
+    store.set_value("tracker_list_cursor", ((start + 1) % count) as i64)?;
+    let gate = gate.clone();
+    jobs.spawn(async move {
+        Ok(SourceOutput::Lists(
+            fetch_lists(urls, start, gate, update).await,
+        ))
+    });
+    Ok(())
 }
 
 async fn health_task(
@@ -1310,7 +1090,7 @@ async fn health_task(
     };
     let infrastructure = if (obs.protocol_reply || obs.http_status.is_some())
         && let Some(ip) = ip
-        && pressure_allows(&gate).await
+        && *gate.read().await == Pressure::Clear
     {
         Some(crate::infrastructure::lookup(ip).await)
     } else {
@@ -1326,9 +1106,12 @@ async fn health_batch(
     store: &mut Store,
     batch: &[Health],
     gate: &PressureGate,
-) -> Result<()> {
+) -> Result<usize> {
     let mut tasks = tokio::task::JoinSet::new();
     for (id, url, ipv6) in batch {
+        if tasks.len() >= gate.read().await.health() {
+            break;
+        }
         let host = url.host_str().unwrap_or_default();
         let family = if *ipv6 { "ipv6" } else { "ipv4" };
         let now = unix_now();
@@ -1355,14 +1138,10 @@ async fn health_batch(
                 store.record(&event)?;
                 store.pause(&host,deadline(unix_now(),backoff))?;settled+=1;
             },
-            _=tick.tick()=>{publish(config,store).await?;settled=0;},
-        }
-        if settled >= 10 {
-            publish(config, store).await?;
-            settled = 0;
+            _=tick.tick()=>{publish(config,store).await?;},
         }
     }
-    Ok(())
+    Ok(settled)
 }
 
 type Activity = (String, Url, String, crate::samples::Sample, String, bool);
@@ -1395,55 +1174,143 @@ fn health_candidates(store: &Store, now: i64) -> Result<Vec<Health>> {
     }
     Ok(health)
 }
+// Walk the oldest-first target list once per turn. A missing software sample
+// at one endpoint must not let an available ghost consume the reserved slot.
+fn activity_candidates(
+    store: &Store,
+    targets: &mut impl Iterator<Item = (String, String)>,
+    width: usize,
+    lane: Lane,
+) -> Result<Vec<Activity>> {
+    let mut hosts = std::collections::HashSet::new();
+    let mut batch = Vec::new();
+    for _ in 0..width.min(scheduler::EXTERNAL_LIMIT) {
+        for (id, raw) in targets.by_ref() {
+            let url = Url::parse(&raw)?;
+            let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+            let now = unix_now();
+            if hosts.contains(&host) || store.paused(&host, now)? {
+                continue;
+            }
+            let selected = store.next_sample_in(&id, lane.pool())?;
+            let Some((source, item)) = selected else {
+                continue;
+            };
+            if crate::pool::is_ghost_hash(&item.info_hash) != (lane == Lane::Ghost) {
+                continue;
+            }
+            let resource = hex::encode(item.info_hash);
+            let v4 = store.announce_allowed(&id, "ipv4", &resource, now)?;
+            let v6 = store.announce_allowed(&id, "ipv6", &resource, now)?;
+            let prefer_v6 = match url.host() {
+                Some(url::Host::Ipv4(_)) => false,
+                Some(url::Host::Ipv6(_)) => true,
+                _ => rand::random(),
+            };
+            let Some(family) = choose_due_family(prefer_v6, v4, v6) else {
+                continue;
+            };
+            hosts.insert(host);
+            batch.push((id, url, source, item, resource, family));
+            break;
+        }
+    }
+    Ok(batch)
+}
+
 async fn activity_batch(
     config: &Config,
     store: &mut Store,
     batch: &[Activity],
     gate: &PressureGate,
+    progress: &mut Progress,
 ) -> Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
     for (id, url, source, item, resource, family) in batch {
-        if !pressure_allows(gate).await {
+        let pressure = *gate.read().await;
+        if tasks.len() >= pressure.background() {
+            progress.deferred += 1;
             break;
         }
-        if store.paused(url.host_str().unwrap_or_default(), unix_now())? {
+        let ghost = crate::pool::is_ghost_hash(&item.info_hash);
+        let host = url.host_str().unwrap_or_default();
+        let family_name = if *family { "ipv6" } else { "ipv4" };
+        let now = unix_now();
+        if (ghost && !matches!(pressure, Pressure::Clear | Pressure::Logical))
+            || store.paused(host, now)?
+            || !store.announce_allowed(id, family_name, resource, now)?
+        {
             continue;
         }
-        let id = id.clone();
-        let url = url.clone();
-        let source = source.clone();
-        let item = item.clone();
-        let resource = resource.clone();
-        let family = *family;
-        let gate = gate.clone();
-        store.mark_activity(&id, unix_now())?;
-        store.pause(url.host_str().unwrap_or_default(), deadline(unix_now(), 5))?;
+        store.mark_activity(id, now)?;
+        store.pause(host, deadline(now, 5))?;
         store.defer_announce(
-            &id,
-            if family { "ipv6" } else { "ipv4" },
-            &resource,
-            deadline(unix_now(), config.settings.interval_seconds),
+            id,
+            family_name,
+            resource,
+            deadline(now, config.settings.interval_seconds),
         )?;
+        let (id, url, source, item, resource, family) = (
+            id.clone(),
+            url.clone(),
+            source.clone(),
+            item.clone(),
+            resource.clone(),
+            *family,
+        );
+        let gate = gate.clone();
         tasks.spawn(async move {
-            let outcome = tokio::time::timeout(
-                Duration::from_secs(50),
-                observe_sample(&id, &url, &item, family, &gate),
-            )
-            .await;
-            (id, url, source, item, resource, family, outcome)
+            let report = observe_sample(&id, &url, &item, family, &gate).await;
+            (id, url, source, item, resource, family, ghost, report)
         });
     }
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     tick.tick().await;
     while !tasks.is_empty() {
-        tokio::select! {
-            result=tasks.join_next()=>if let Some(Ok((id,url,source,item,resource,family,outcome)))=result {
-                let report=match outcome {Ok(v)=>v,Err(_)=>{let mut event=activity_event(&id,family,"sample_announce");event.error_category=Some("budget_exhausted".into());ActivityOutcome{delay:1800,backoff:false,peers:Vec::new(),bitmaps:0,coverage:None,stages:vec![event]}}};
-                store.sample_evidence(crate::store::ActivityEvidence {endpoint:&id,source:&source,sample:&item,peers:&report.peers,bitmaps:report.bitmaps as u64,coverage:report.coverage,stages:&report.stages})?;
-                store.defer_announce(&id,if family {"ipv6"}else{"ipv4"},&resource,deadline(unix_now(),report.delay.max(config.settings.interval_seconds)))?;
-                if report.backoff {store.pause(url.host_str().unwrap_or_default(),deadline(unix_now(),report.delay))?;}
-            },
-            _=tick.tick()=>{publish(config,store).await?;},
+        let result = tokio::select! {
+            result = tasks.join_next() => result,
+            _ = tick.tick() => {
+                publish(config, store).await?;
+                continue;
+            }
+        };
+        let Some(Ok((id, url, source, item, resource, family, ghost, report))) = result else {
+            progress.deferred += 1;
+            continue;
+        };
+        let now = unix_now();
+        store.defer_announce(
+            &id,
+            if family { "ipv6" } else { "ipv4" },
+            &resource,
+            deadline(now, report.delay.max(config.settings.interval_seconds)),
+        )?;
+        if report.backoff {
+            store.pause(
+                url.host_str().unwrap_or_default(),
+                deadline(now, report.delay),
+            )?;
+        }
+        store.sample_evidence(crate::store::ActivityEvidence {
+            endpoint: &id,
+            source: &source,
+            sample: &item,
+            peers: &report.peers,
+            bitmaps: report.bitmaps as u64,
+            coverage: report.coverage,
+            stages: &report.stages,
+        })?;
+        if ghost {
+            progress.ghost += 1;
+        } else {
+            progress.real += 1;
+            progress.real_replies += usize::from(
+                report
+                    .stages
+                    .iter()
+                    .any(|event| event.stage == "sample_announce" && event.protocol_reply),
+            );
+            progress.handshakes += report.peers.len();
         }
     }
     Ok(())
@@ -1454,135 +1321,351 @@ async fn publish(config: &Config, store: &mut Store) -> Result<()> {
     store.publish(config.settings.interval_seconds, &config.settings.own_hosts)
 }
 
-pub async fn cycle(config: &Config, store: &mut Store, full_cycle: bool) -> Result<()> {
-    let gate: PressureGate = std::sync::Arc::new(tokio::sync::RwLock::new(Pressure::Unknown));
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(200))
-        .build();
-    let _monitor = if let Ok(client) = client {
-        refresh_pressure(&client, &gate).await;
-        let monitor_gate = gate.clone();
-        Some(StopMonitor(tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(14)).await;
-                refresh_pressure(&client, &monitor_gate).await;
+fn commit_sources(
+    store: &mut Store,
+    turn: crate::pool::Collection,
+    progress: &mut Progress,
+) -> Result<()> {
+    let succeeded = turn
+        .update
+        .sources
+        .iter()
+        .filter(|s| !s.source.is_forum() && s.status == "ok")
+        .count();
+    store.set_value("pool_resume", i64::from(turn.interrupted || succeeded == 0))?;
+    store.set_value("pool_source_cursor", turn.next as i64)?;
+    store.replace_pool(turn.update)?;
+    progress.sources += succeeded;
+    progress.deferred += usize::from(turn.interrupted || succeeded == 0);
+    Ok(())
+}
+
+pub(crate) struct Runner {
+    gate: PressureGate,
+    _monitor: Option<StopMonitor>,
+    jobs: SourceTasks,
+}
+
+impl Runner {
+    pub(crate) async fn new() -> Self {
+        let gate: PressureGate = std::sync::Arc::new(tokio::sync::RwLock::new(Pressure::Unknown));
+        let monitor = if let Ok(client) = crate::stats::client() {
+            let mut tick = tokio::time::interval(Duration::from_secs(scheduler::MONITOR_SECS));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+            refresh_pressure(&client, &gate).await;
+            let gate = gate.clone();
+            Some(StopMonitor(tokio::spawn(async move {
+                loop {
+                    tick.tick().await;
+                    refresh_pressure(&client, &gate).await;
+                }
+            })))
+        } else {
+            None
+        };
+        Self {
+            gate,
+            _monitor: monitor,
+            jobs: SourceTasks::new(),
+        }
+    }
+
+    pub(crate) fn collecting(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    fn drain(&mut self, config: &Config, store: &mut Store, progress: &mut Progress) -> Result<()> {
+        while let Some(result) = self.jobs.try_join_next() {
+            match result {
+                Ok(Ok(SourceOutput::Lists(update))) => {
+                    for (host, until) in update.pauses {
+                        store.pause(&host, until)?;
+                    }
+                    let items: Vec<_> = update.items.into_iter().collect();
+                    store.ingest(&items, &config.settings.service_aliases)?;
+                    store.finish_baseline()?;
+                    store.set_value("tracker_list_cursor", update.next as i64)?;
+                    finish_discovery(store, update.completed, unix_now())?;
+                    progress.lists += update.lists;
+                    progress.deferred += usize::from(!update.completed);
+                }
+                Ok(Ok(SourceOutput::Pool(turn))) => commit_sources(store, turn, progress)?,
+                Ok(Err(_)) | Err(_) => {
+                    progress.deferred += 1;
+                    tracing::warn!("source collection deferred");
+                }
             }
-        })))
-    } else {
-        None
-    };
-    if !full_cycle {
-        // Waking for a health deadline must not accelerate collection or sample announces.
-        let candidates = health_candidates(store, unix_now())?;
-        return health_batch(config, store, &candidates[..candidates.len().min(4)], &gate).await;
-    }
-    discover(config, store, &gate).await?;
-    let now = unix_now();
-    let daily_due = store
-        .value("pool_updated_at")?
-        .is_none_or(|at| now.saturating_sub(at) >= 86400);
-    let retry_due = store
-        .value("pool_last_attempt")?
-        .is_none_or(|at| now.saturating_sub(at) >= 1800);
-    let mut pool_task = if daily_due && retry_due && pressure_allows(&gate).await {
-        let previous = store.previous_pool()?;
-        let source_settings = std::fs::read_to_string(&config.settings.sources_file)
-            .ok()
-            .and_then(|text| toml::from_str::<Sources>(&text).ok());
-        let forum_api_origin = source_settings
-            .as_ref()
-            .and_then(|sources| sources.forum_api_origin.clone());
-        let navigation = source_settings
-            .map(|sources| sources.forum_navigation_roots)
-            .unwrap_or_default();
-        store.set_value("pool_last_attempt", now)?;
-        Some(AbortTask(tokio::spawn(async move {
-            crate::pool::collect_daily(&previous, now, forum_api_origin.as_deref(), &navigation)
-                .await
-        })))
-    } else {
-        None
-    };
-    store.finish_baseline()?;
-    publish(config, store).await?;
-    let mut health = health_candidates(store, unix_now())?;
-    // Build independent oldest-first lists before launching either lane. Each
-    // wave has at most four network tasks, and the lanes alternate per wave.
-    let mut activity = Vec::new();
-    let mut activity_hosts = std::collections::HashSet::new();
-    for (id, raw) in store.activity_targets()? {
-        let url = Url::parse(&raw)?;
-        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        if store.paused(&host, unix_now())? || activity_hosts.contains(&host) {
-            continue;
         }
-        let Some((source, item)) = store.next_sample(&id)? else {
-            continue;
-        };
-        let resource = hex::encode(item.info_hash);
+        Ok(())
+    }
+
+    // Only one source job at a time. The list retry floor leaves room for a
+    // due pool refresh on the next turn, even if every list request fails.
+    fn start_sources(
+        &mut self,
+        config: &Config,
+        store: &mut Store,
+        progress: &mut Progress,
+    ) -> Result<()> {
         let now = unix_now();
-        let ipv4_due = store.announce_allowed(&id, "ipv4", &resource, now)?;
-        let ipv6_due = store.announce_allowed(&id, "ipv6", &resource, now)?;
-        let chosen = choose_due_family(rand::random(), ipv4_due, ipv6_due);
-        let Some(family) = chosen else {
-            store.mark_activity(&id, unix_now())?;
-            continue;
-        };
-        activity_hosts.insert(host);
-        activity.push((id, url, source, item, resource, family));
-        if activity.len() >= 256 {
-            break;
+        if begin_discovery(store, now)? {
+            if start_lists(config, store, &self.gate, &mut self.jobs).is_err() {
+                progress.deferred += 1;
+                tracing::warn!("tracker list discovery deferred");
+            }
+            if self.collecting() {
+                return Ok(());
+            }
         }
-    }
-    let mut hi = 0usize;
-    let mut ai = 0usize;
-    let mut refreshed = Instant::now();
-    while hi < health.len() || ai < activity.len() || pool_task.is_some() {
-        if pool_task.as_ref().is_some_and(|task| task.0.is_finished())
-            && let Some(mut task) = pool_task.take()
-            && let Ok(Ok(update)) = (&mut task.0).await
+        let due = store.value("pool_resume")? == Some(1)
+            || store
+                .value("pool_updated_at")?
+                .is_none_or(|at| now.saturating_sub(at) >= 86400);
+        if due
+            && store
+                .value("pool_last_attempt")?
+                .is_none_or(|at| now.saturating_sub(at) >= 1800)
         {
-            store.replace_pool(update)?;
+            let previous = store.previous_pool()?;
+            let start = store.value("pool_source_cursor")?.unwrap_or(0).max(0) as usize;
+            store.set_value("pool_last_attempt", now)?;
+            let gate = self.gate.clone();
+            self.jobs.spawn(async move {
+                let turn = crate::pool::collect_turn(&previous, now, Some(gate), start).await?;
+                Ok(SourceOutput::Pool(turn))
+            });
         }
-        if pool_task.is_some() && !pressure_allows(&gate).await {
-            drop(pool_task.take());
+        Ok(())
+    }
+
+    pub(crate) async fn turn(
+        &mut self,
+        config: &Config,
+        store: &mut Store,
+        full: bool,
+    ) -> Result<()> {
+        use scheduler::Work;
+        let mut progress = Progress::default();
+        self.drain(config, store, &mut progress)?;
+        let pressure = *self.gate.read().await;
+        let plan = scheduler::plan(
+            pressure,
+            full,
+            self.collecting(),
+            unix_now(),
+            store.value("scheduler_ghost_at")?,
+        );
+        let mut targets = if plan.real > 0 {
+            store.activity_targets()?.into_iter()
+        } else {
+            Vec::new().into_iter()
+        };
+        let wave = Instant::now();
+        for work in plan.work() {
+            let available = scheduler::available(self.collecting());
+            match work {
+                Work::Sources => self.start_sources(config, store, &mut progress)?,
+                Work::Real(width) => {
+                    let batch =
+                        activity_candidates(store, &mut targets, width.min(available), Lane::Real)?;
+                    activity_batch(config, store, &batch, &self.gate, &mut progress).await?;
+                }
+                Work::Health(width) => {
+                    let mut batch = health_candidates(store, unix_now())?;
+                    batch.truncate(width.min(available));
+                    progress.health += health_batch(config, store, &batch, &self.gate).await?;
+                }
+                Work::Ghost => {
+                    let mut ghosts = store.activity_targets()?.into_iter();
+                    let batch = activity_candidates(store, &mut ghosts, 1, Lane::Ghost)?;
+                    activity_batch(config, store, &batch, &self.gate, &mut progress).await?;
+                }
+                Work::Publish => publish(config, store).await?,
+            }
         }
-        // The collector counts as one of four external network tasks.
-        let width = if pool_task.is_some() { 3 } else { 4 };
-        if hi < health.len() {
-            let end = (hi + width).min(health.len());
-            health_batch(config, store, &health[hi..end], &gate).await?;
-            hi = end;
+        // Only clear turns may spend spare time on additional samples.
+        if full && pressure == Pressure::Clear {
+            for _ in 1..scheduler::MAX_WAVES {
+                if wave.elapsed() >= Duration::from_secs(15)
+                    || *self.gate.read().await != Pressure::Clear
+                {
+                    break;
+                }
+                let width = scheduler::available(self.collecting());
+                let batch = activity_candidates(store, &mut targets, width, Lane::Real)?;
+                if batch.is_empty() {
+                    break;
+                }
+                activity_batch(config, store, &batch, &self.gate, &mut progress).await?;
+            }
         }
-        if ai < activity.len() && pressure_allows(&gate).await {
-            let end = (ai + width).min(activity.len());
-            activity_batch(config, store, &activity[ai..end], &gate).await?;
-            ai = end;
-        }
-        publish(config, store).await?;
-        // Activities may run for minutes; re-read newly due health work rather
-        // than waiting for the complete activity backlog to drain.
-        if refreshed.elapsed() >= Duration::from_secs(30) {
-            health = health_candidates(store, unix_now())?;
-            hi = 0;
-            refreshed = Instant::now();
-        }
-        if hi >= health.len() && ai < activity.len() && !pressure_allows(&gate).await {
-            break;
-        }
-        if hi >= health.len() && ai >= activity.len() && pool_task.is_some() {
-            tokio::time::sleep(Duration::from_secs(15)).await;
+        self.drain(config, store, &mut progress)?;
+        let now = unix_now();
+        progress.report(store, pressure, now)?;
+        scheduler::alerts(store, now)?;
+        Ok(())
+    }
+}
+
+// A one-shot invocation owns its workers until both source types have had a
+// turn. Keep servicing health and publication while the workers run.
+pub async fn cycle(config: &Config, store: &mut Store, full_cycle: bool) -> Result<()> {
+    let mut runner = Runner::new().await;
+    runner.turn(config, store, full_cycle).await?;
+    if full_cycle {
+        for pass in 0..2 {
+            while runner.collecting() {
+                tokio::time::sleep(Duration::from_secs(scheduler::MONITOR_SECS)).await;
+                runner.turn(config, store, false).await?;
+            }
+            if pass == 0 && runner.gate.read().await.sources() {
+                let mut progress = Progress::default();
+                runner.start_sources(config, store, &mut progress)?;
+                progress.report(store, *runner.gate.read().await, unix_now())?;
+            }
         }
     }
-    publish(config, store).await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stats::pressure_from_json;
+
+    #[test]
+    fn failed_publication_rolls_back_generation_and_replays_private_events() -> Result<()> {
+        fn snapshot(db: &rusqlite::Connection) -> rusqlite::Result<(i64, i64, i64)> {
+            db.query_row(
+                "SELECT (SELECT v FROM publication_meta WHERE k='generation'),
+                        (SELECT v FROM publication_meta WHERE k='event_cursor'),
+                        (SELECT COUNT(*) FROM observations)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        }
+        let dir =
+            std::env::temp_dir().join(format!("tracker-generation-{}", rand::random::<u64>()));
+        let mut store = Store::open(&dir)?;
+        store.ingest(
+            &["https://plan.example.org/announce".into()],
+            &Default::default(),
+        )?;
+        store.publish(1800, &[])?;
+        let mut reader = rusqlite::Connection::open(dir.join("public.sqlite3"))?;
+        let before = snapshot(&reader)?;
+        store.record(&Observation {
+            endpoint_id: store.targets()?[0].0.clone(),
+            family: "ipv4".into(),
+            stage: "announce".into(),
+            observed_at: unix_now(),
+            result: "accepted".into(),
+            protocol_reply: true,
+            ..Default::default()
+        })?;
+        // Fail the last write, after generation and the event cursor advanced.
+        reader.execute_batch(
+            "CREATE TRIGGER fail_overview BEFORE INSERT ON documents WHEN NEW.key='overview'
+             BEGIN SELECT RAISE(ABORT, 'mock publication failure'); END;",
+        )?;
+        let error = store.publish(1800, &[]).unwrap_err();
+        assert!(error.to_string().contains("mock publication failure"));
+        assert_eq!(snapshot(&reader)?, before);
+        reader.execute_batch("DROP TRIGGER fail_overview")?;
+        let pinned = reader.transaction()?;
+        assert_eq!(snapshot(&pinned)?, before);
+        store.publish(1800, &[])?;
+        assert_eq!(snapshot(&pinned)?, before);
+        pinned.commit()?;
+        let after = snapshot(&reader)?;
+        assert_eq!(after.0, before.0 + 1);
+        assert!(after.1 > before.1);
+        assert_eq!(after.2, before.2 + 1);
+        drop(reader);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_source_cannot_block_a_turn_or_publication() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tracker-pending-{}", rand::random::<u64>()));
+        let mut store = Store::open(&dir)?;
+        // Empty target set and cached metrics keep this test entirely offline.
+        store.set_value("native_stats_last", i64::MAX)?;
+        let config = Config {
+            data_dir: dir.clone(),
+            settings: Default::default(),
+        };
+        let mut runner = Runner {
+            gate: std::sync::Arc::new(tokio::sync::RwLock::new(Pressure::Logical)),
+            _monitor: None,
+            jobs: SourceTasks::new(),
+        };
+        runner.jobs.spawn(std::future::pending());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            runner.turn(&config, &mut store, true),
+        )
+        .await??;
+        assert!(runner.collecting());
+        assert!(store.value("scheduler_started_at")?.is_some());
+        drop(runner);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn real_lane_skips_blocked_families_without_consuming_a_ghost() -> Result<()> {
+        use crate::pool::{PoolKind, PoolUpdate, SampleRecord, Source, ghost_samples};
+        let dir = std::env::temp_dir().join(format!("tracker-lanes-{}", rand::random::<u64>()));
+        let mut store = Store::open(&dir)?;
+        let now = unix_now();
+        let mut samples = ghost_samples(now);
+        samples.push(SampleRecord {
+            info_hash: [7; 20],
+            pool: PoolKind::Official,
+            source: Source::Debian,
+            name: "test".into(),
+            discovered_at: now,
+            geometry: Some((1, 10, 10)),
+        });
+        store.replace_pool(PoolUpdate {
+            samples,
+            sources: Vec::new(),
+            collected_at: now,
+        })?;
+        let resource = hex::encode([7; 20]);
+        for id in ["first", "second"] {
+            store.defer_announce(id, "ipv4", &resource, i64::MAX)?;
+        }
+        store.defer_announce("first", "ipv6", &resource, i64::MAX)?;
+        let targets = || {
+            [
+                (
+                    String::from("first"),
+                    String::from("https://one.example/announce"),
+                ),
+                (
+                    String::from("second"),
+                    String::from("https://two.example/announce"),
+                ),
+            ]
+            .into_iter()
+        };
+        let real = activity_candidates(&store, &mut targets(), 1, Lane::Real)?;
+        assert_eq!(real.len(), 1);
+        assert_eq!(real[0].0, "second");
+        assert!(real[0].5);
+        let ghost = activity_candidates(&store, &mut targets(), 1, Lane::Ghost)?;
+        assert_eq!(ghost[0].0, "first");
+        assert!(crate::pool::is_ghost_hash(&ghost[0].3.info_hash));
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn discovery_attempts_back_off_and_completion_controls_six_hour_interval() -> Result<()> {
@@ -1952,11 +2035,11 @@ mod tests {
         );
         assert_eq!(
             pressure_from_json(br#"{"pressure":{"active":true,"reason":"memory_admission"}}"#),
-            Pressure::Active
+            Pressure::Unknown
         );
         assert_eq!(
             pressure_from_json(br#"{"pressure":{"active":true,"reason":"http_concurrency"}}"#),
-            Pressure::Active
+            Pressure::Congested
         );
         assert_eq!(pressure_from_json(b"unavailable"), Pressure::Unknown);
         assert_eq!(
@@ -1965,7 +2048,7 @@ mod tests {
         );
         let gate: PressureGate = std::sync::Arc::new(tokio::sync::RwLock::new(Pressure::Unknown));
         assert!(!pressure_allows(&gate).await);
-        *gate.write().await = Pressure::Active;
+        *gate.write().await = Pressure::Congested;
         assert!(!pressure_allows(&gate).await);
         *gate.write().await = Pressure::Clear;
         assert!(pressure_allows(&gate).await);
@@ -2009,9 +2092,23 @@ mod tests {
             settings: Default::default(),
         };
         let gate: PressureGate = std::sync::Arc::new(tokio::sync::RwLock::new(Pressure::Unknown));
-        activity_batch(&config, &mut store, &activity, &gate).await?;
-        *gate.write().await = Pressure::Active;
-        activity_batch(&config, &mut store, &activity, &gate).await?;
+        activity_batch(
+            &config,
+            &mut store,
+            &activity,
+            &gate,
+            &mut Progress::default(),
+        )
+        .await?;
+        *gate.write().await = Pressure::Congested;
+        activity_batch(
+            &config,
+            &mut store,
+            &activity,
+            &gate,
+            &mut Progress::default(),
+        )
+        .await?;
         assert_eq!(health_candidates(&store, now)?.len(), 1);
         store.publish(1800, &[])?;
         let public = rusqlite::Connection::open(dir.join("public.sqlite3"))?;
@@ -2098,22 +2195,6 @@ mod tests {
         assert!(compact_peers(&[127, 0, 0, 1, 0x1a, 0xe1], false).is_empty());
         assert!(compact_peers(&[1, 2, 3], false).is_empty());
         assert_eq!(compact_peers(&[1, 1, 1, 1, 0x1a, 0xe1], false).len(), 1);
-    }
-    #[test]
-    fn official_sources_allow_expected_routes_but_not_external_urls() {
-        let arch = Url::parse("https://archlinux.org/download/").unwrap();
-        assert!(
-            official_sample_link("arch", &arch, "/releng/releases/2026.11.01/torrent/").is_some()
-        );
-        assert!(official_sample_link("arch", &arch, "https://example.org/a.torrent").is_none());
-        assert!(
-            official_sample_link("arch", &arch, "/releng/releases/latest/torrent/?secret=1")
-                .is_none()
-        );
-        assert!(fedora_torrent_name(
-            "Fedora-Workstation-Live-x86_64-45.torrent"
-        ));
-        assert!(!fedora_torrent_name("../other.torrent"));
     }
     #[test]
     fn newly_due_health_is_visible_during_activity_backlog() -> Result<()> {

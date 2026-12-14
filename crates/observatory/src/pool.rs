@@ -1,6 +1,7 @@
 //! Independent, bounded daily candidate collection. All records are private.
 //! The caller owns the transaction that commits the whole returned pool and
 //! source state together; a failed collection must never partially replace it.
+use crate::scheduler::PressureGate;
 use anyhow::{Context, Result, ensure};
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,7 @@ pub(crate) const GHOST_SAMPLE_COUNT: usize = 16;
 const MAX_REQUESTS: usize = 40;
 const MAX_PAGE: usize = 2 * 1024 * 1024;
 const MAX_TORRENT: usize = 4 * 1024 * 1024;
-// Covers the bounded official fetches plus TPB and forum feeds while limiting
+// Covers the bounded official fetches plus TPB feeds while limiting
 // the aggregate response-body volume of a complete collection cycle.
 const MAX_COLLECTION_BYTES: usize = 128 * 1024 * 1024;
 const AGENT: &str = "TrackerObservatory";
@@ -55,51 +56,12 @@ impl Source {
     }
 }
 
+/// Compatibility only. These values are ignored and never used for requests.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ForumNavigationRoots {
     pub fby_lt1: Option<String>,
     pub fby_418: Option<String>,
-}
-
-fn parse_navigation_url(value: &str) -> Option<Url> {
-    if value.len() > 512 || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return None;
-    }
-    let url = Url::parse(value).ok()?;
-    if url.scheme() != "https"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port_or_known_default() != Some(443)
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path().contains('%')
-        || !matches!(url.host(), Some(url::Host::Domain(_)))
-    {
-        return None;
-    }
-    Some(url)
-}
-
-fn navigation_allowed(roots: &HashMap<Source, Url>, source: Source, url: &Url) -> bool {
-    let Some(base) = roots.get(&source) else {
-        return false;
-    };
-    if url.scheme() != "https"
-        || url.origin() != base.origin()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path().contains('%')
-    {
-        return false;
-    }
-    url.path() == "/robots.txt"
-        || url.path() == "/"
-        || roots
-            .values()
-            .any(|other| other.origin() == base.origin() && other.path() == url.path())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,16 +110,13 @@ pub struct PoolUpdate {
     pub collected_at: i64,
 }
 
-const SOURCES: [Source; 9] = [
+const SOURCES: [Source; 6] = [
     Source::Debian,
     Source::Ubuntu,
     Source::Fedora,
     Source::Arch,
     Source::TpbRecent,
     Source::TpbAll,
-    Source::Hjd,
-    Source::FbyLt1,
-    Source::Fby418,
 ];
 fn root(source: Source) -> Option<&'static str> {
     match source {
@@ -235,84 +194,28 @@ fn is_official_torrent(source: Source, url: &Url) -> bool {
         })
 }
 
-fn parse_forum_origin(value: &str) -> Option<Url> {
-    let url = Url::parse(value.trim()).ok()?;
-    if url.scheme() != "https"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port_or_known_default() != Some(443)
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !matches!(url.host(), Some(url::Host::Domain(_)))
-    {
-        return None;
-    }
-    Some(url)
-}
-
-fn forum_api_allowed(base: &Url, url: &Url) -> bool {
-    if url.scheme() != "https"
-        || url.origin() != base.origin()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || url.path().contains('%')
-    {
-        return false;
-    }
-    if url.path() == "/robots.txt" {
-        return url.query().is_none();
-    }
-    if !matches!(
-        url.path(),
-        "/torrent/getlist1"
-            | "/torrent/getlist2"
-            | "/torrent/getlist3"
-            | "/torrent/getlist4"
-            | "/torrent/getlist5"
-            | "/torrent/getlist6"
-    ) {
-        return false;
-    }
-    let pairs = url.query_pairs().collect::<Vec<_>>();
-    pairs.len() == 2
-        && pairs.iter().any(|(k, v)| k == "t" && v == "2")
-        && pairs
-            .iter()
-            .any(|(k, v)| k == "p" && (v == "1" || v == "2"))
-}
-
 struct Collector {
     requests: usize,
     last: HashMap<String, Instant>,
     retry_at: HashMap<Source, i64>,
     now: i64,
-    forum_api_origin: Option<Url>,
-    navigation_roots: HashMap<Source, Url>,
+    gate: Option<PressureGate>,
+    deadline: Instant,
+    interrupted: bool,
     received_bytes: usize,
 }
-enum FetchResult {
-    Body(Vec<u8>),
-    Redirect(Url),
-}
 impl Collector {
-    fn source_url(&self, source: Source) -> Option<Url> {
-        match source {
-            Source::Hjd => self.forum_api_origin.clone(),
-            Source::FbyLt1 | Source::Fby418 => self.navigation_roots.get(&source).cloned(),
-            _ => root(source).and_then(|s| Url::parse(s).ok()),
+    async fn admitted(&mut self) -> bool {
+        let blocked = match &self.gate {
+            Some(gate) => !gate.read().await.sources(),
+            None => false,
+        };
+        if blocked || Instant::now() >= self.deadline {
+            self.interrupted = true;
         }
+        !self.interrupted
     }
-    fn url_allowed(&self, source: Source, url: &Url) -> bool {
-        allowed(source, url)
-            || (source == Source::Hjd
-                && self
-                    .forum_api_origin
-                    .as_ref()
-                    .is_some_and(|base| forum_api_allowed(base, url)))
-            || navigation_allowed(&self.navigation_roots, source, url)
-    }
+
     fn account_bytes(&mut self, count: usize) -> Result<()> {
         self.received_bytes = self.received_bytes.saturating_add(count);
         ensure!(
@@ -322,13 +225,8 @@ impl Collector {
         Ok(())
     }
     async fn fetch(&mut self, source: Source, url: &Url, limit: usize) -> Result<Vec<u8>> {
-        match self.fetch_once(source, url, limit).await? {
-            FetchResult::Body(body) => Ok(body),
-            FetchResult::Redirect(_) => anyhow::bail!("redirect deferred"),
-        }
-    }
-    async fn fetch_once(&mut self, source: Source, url: &Url, limit: usize) -> Result<FetchResult> {
-        ensure!(self.url_allowed(source, url), "unapproved source URL");
+        ensure!(allowed(source, url), "unapproved source URL");
+        ensure!(self.admitted().await, "collection paused");
         ensure!(
             self.requests < MAX_REQUESTS,
             "source request budget exhausted"
@@ -344,6 +242,7 @@ impl Collector {
                 sleep(wait).await;
             }
         }
+        ensure!(self.admitted().await, "collection paused");
         self.requests += 1;
         self.last.insert(host.to_string(), Instant::now());
         let addresses =
@@ -357,6 +256,7 @@ impl Collector {
             found.push(address);
         }
         let address = *found.first().context("no public DNS address")?;
+        ensure!(self.admitted().await, "collection paused");
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -365,10 +265,11 @@ impl Collector {
             .timeout(Duration::from_secs(12))
             .build()?;
         let mut response = client.get(url.clone()).send().await?;
-        if response.status().as_u16() == 404 && url.path() == "/robots.txt" {
-            return Ok(FetchResult::Body(b"User-agent: *\nDisallow:\n".to_vec()));
-        }
-        if matches!(response.status().as_u16(), 403 | 429 | 502 | 503) {
+        if matches!(response.status().as_u16(), 403 | 429 | 502 | 503)
+            || response
+                .headers()
+                .contains_key(reqwest::header::RETRY_AFTER)
+        {
             let status = response.status().as_u16();
             let raw = response
                 .headers()
@@ -378,29 +279,23 @@ impl Collector {
             let delay = retry_after(raw, received).max(1800);
             // Same exact host shares a pause across source IDs, including TPB feeds.
             for item in SOURCES {
-                if self
-                    .source_url(item)
+                if root(item)
+                    .and_then(|s| Url::parse(s).ok())
                     .and_then(|x| x.host_str().map(str::to_string))
                     .as_deref()
                     == Some(host)
                 {
-                    self.retry_at.insert(item, received.saturating_add(delay));
+                    let until = self.retry_at.entry(item).or_default();
+                    *until = (*until).max(received.saturating_add(delay));
                 }
             }
-            self.retry_at.insert(source, received.saturating_add(delay));
             if status == 502 {
                 anyhow::bail!("http_502");
             }
             anyhow::bail!("source deferred");
         }
-        if response.status().is_redirection() {
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .context("missing redirect location")?;
-            ensure!(location.len() <= 2048, "redirect too long");
-            return Ok(FetchResult::Redirect(url.join(location)?));
+        if response.status().as_u16() == 404 && url.path() == "/robots.txt" {
+            return Ok(b"User-agent: *\nDisallow:\n".to_vec());
         }
         ensure!(
             response.status().is_success(),
@@ -415,7 +310,7 @@ impl Collector {
             );
             body.extend_from_slice(&chunk);
         }
-        Ok(FetchResult::Body(body))
+        Ok(body)
     }
 }
 
@@ -595,183 +490,28 @@ fn hash_sample(source: Source, value: &str, now: i64) -> Option<SampleRecord> {
     }
     let mut info_hash = [0u8; 20];
     hex::decode_to_slice(value, &mut info_hash).ok()?;
-    let (pool, name) = if source.is_forum() {
-        (PoolKind::Forum, "幽灵样本")
-    } else {
-        (PoolKind::Official, "TPB")
-    };
+    if !source.is_index() || is_ghost_hash(&info_hash) {
+        return None;
+    }
     Some(SampleRecord {
         info_hash,
-        pool,
+        pool: PoolKind::Official,
         source,
-        name: name.into(),
+        name: "TPB".into(),
         discovered_at: now,
         geometry: None,
     })
 }
 
-fn forum_page_number(value: &Value) -> Option<u64> {
-    let n = match value {
-        Value::Number(n) => n.as_u64()?,
-        Value::String(s)
-            if !s.is_empty() && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            s.parse().ok()?
-        }
-        _ => return None,
-    };
-    (1..=10_000).contains(&n).then_some(n)
-}
-
-fn parse_forum_feed(body: &[u8], requested_page: u64, now: i64) -> Result<Vec<SampleRecord>> {
-    ensure!(body.len() <= MAX_PAGE, "source response too large");
-    let data: Value = serde_json::from_slice(body)?;
-    let page = forum_page_number(data.get("pagecurrent").context("invalid page")?)
-        .context("invalid page")?;
-    let pages = forum_page_number(data.get("pagetotal").context("invalid page total")?)
-        .context("invalid page total")?;
-    ensure!(
-        page == requested_page && page <= pages,
-        "mismatched pagination"
-    );
-    let rows = data
-        .get("listav")
-        .and_then(Value::as_array)
-        .context("invalid source list")?;
-    ensure!(rows.len() <= 100, "source list too large");
-    let mut output = Vec::new();
-    for row in rows {
-        let Some(id) = row.get("tId").and_then(Value::as_str) else {
-            continue;
-        };
-        if id.len() != 40 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-            continue;
-        }
-        let Some(raw) = row.get("tLinkM").and_then(Value::as_str) else {
-            continue;
-        };
-        if raw.len() > 65536 {
-            continue;
-        }
-        let Ok(magnet) = Url::parse(raw) else {
-            continue;
-        };
-        if magnet.scheme() != "magnet" {
-            continue;
-        }
-        let mut topics = magnet
-            .query_pairs()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("xt"))
-            .filter_map(|(_, v)| {
-                if v.get(..9)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:btih:"))
-                {
-                    v.get(9..).map(str::to_ascii_lowercase)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        topics.sort();
-        topics.dedup();
-        if topics.len() != 1 || !topics[0].eq_ignore_ascii_case(id) {
-            continue;
-        }
-        if let Some(sample) = hash_sample(Source::Hjd, id, now) {
-            output.push(sample);
-        }
-    }
-    Ok(output)
-}
-
-async fn forum_api(c: &mut Collector, now: i64) -> Result<Vec<SampleRecord>> {
-    let origin = c
-        .forum_api_origin
-        .clone()
-        .context("source_not_configured")?;
-    let robots = origin.join("/robots.txt")?;
-    let policy = c.fetch(Source::Hjd, &robots, 256 * 1024).await?;
-    let mut out = Vec::new();
-    for board in choose_forum_boards() {
-        let path = format!("/torrent/getlist{board}");
-        ensure!(robots_allow(&policy, &path), "robots_denied");
-        if c.requests >= MAX_REQUESTS {
-            break;
-        }
-        let mut url = origin.join(&path)?;
-        url.query_pairs_mut()
-            .append_pair("t", "2")
-            .append_pair("p", "1");
-        let body = c.fetch(Source::Hjd, &url, MAX_PAGE).await?;
-        out.extend(parse_forum_feed(&body, 1, now)?);
-    }
-    ensure!(!out.is_empty(), "source_empty");
-    Ok(out)
-}
-
-fn choose_forum_boards() -> [u8; 3] {
-    let mut boards = [1, 2, 3, 4, 5, 6];
-    boards.shuffle(&mut rand::rng());
-    [boards[0], boards[1], boards[2]]
-}
-
-async fn forum(c: &mut Collector, source: Source, now: i64) -> Result<Vec<SampleRecord>> {
-    if source == Source::Hjd {
-        return forum_api(c, now).await;
-    }
-    let url = c.source_url(source).context("source_not_configured")?;
+async fn index_samples(c: &mut Collector, source: Source, now: i64) -> Result<Vec<SampleRecord>> {
+    let url = Url::parse(root(source).context("source_not_configured")?)?;
     let robots = url.join("/robots.txt")?;
     let policy = c.fetch(source, &robots, 256 * 1024).await?;
     ensure!(
         robots_allow(&policy, url.path()),
         "robots policy not confirmed"
     );
-    let body = if matches!(source, Source::FbyLt1 | Source::Fby418) {
-        let mut current = url.clone();
-        let mut visited = HashSet::new();
-        let mut result = None;
-        for _ in 0..=2 {
-            ensure!(
-                c.url_allowed(source, &current) && robots_allow(&policy, current.path()),
-                "redirect denied"
-            );
-            ensure!(visited.insert(current.to_string()), "redirect loop");
-            match c.fetch_once(source, &current, MAX_PAGE).await? {
-                FetchResult::Body(body) => {
-                    result = Some(body);
-                    break;
-                }
-                FetchResult::Redirect(target) => {
-                    ensure!(
-                        c.url_allowed(source, &target),
-                        "redirect target not allowlisted"
-                    );
-                    current = target;
-                }
-            }
-        }
-        result.context("navigation redirect limit")?
-    } else {
-        c.fetch(source, &url, MAX_PAGE).await?
-    };
-    if matches!(source, Source::Hjd | Source::FbyLt1 | Source::Fby418) {
-        // The legacy page used a changing client-side API; do not guess API
-        // routes, circumvent challenges, or publish any fetched page text.
-        let text = std::str::from_utf8(&body)?;
-        let mut out = Vec::new();
-        for part in text.split("urn:btih:").skip(1).take(1000) {
-            let hash: String = part
-                .chars()
-                .take_while(|c| c.is_ascii_hexdigit())
-                .take(40)
-                .collect();
-            if let Some(sample) = hash_sample(source, &hash, now) {
-                out.push(sample);
-            }
-        }
-        ensure!(!out.is_empty(), "forum index format unsupported");
-        return Ok(out);
-    }
+    let body = c.fetch(source, &url, MAX_PAGE).await?;
     let values: Vec<Value> = serde_json::from_slice(&body)?;
     let items: Vec<_> = values
         .into_iter()
@@ -786,7 +526,7 @@ async fn forum(c: &mut Collector, source: Source, now: i64) -> Result<Vec<Sample
             Some(item)
         })
         .collect();
-    ensure!(!items.is_empty(), "no recognized forum samples");
+    ensure!(!items.is_empty(), "no recognized index samples");
     Ok(items)
 }
 
@@ -858,9 +598,7 @@ async fn official(c: &mut Collector, source: Source, now: i64) -> Result<Vec<Sam
     Ok(samples)
 }
 
-/// Build a complete daily candidate in memory. Preserve old records for failed
-/// or paused sources; calling code must persist the returned pool and retry
-/// state atomically and honor its own scheduler/pressure controls.
+/// The legacy forum slot now contains only locally constructed diagnostic hashes.
 pub fn ghost_samples(now: i64) -> Vec<SampleRecord> {
     use sha1::{Digest, Sha1};
     (0..GHOST_SAMPLE_COUNT)
@@ -893,9 +631,26 @@ pub fn is_ghost_hash(hash: &[u8; 20]) -> bool {
 pub async fn collect_daily(
     previous: &PreviousPool,
     now: i64,
-    forum_api_origin: Option<&str>,
-    navigation: &ForumNavigationRoots,
+    _forum_api_origin: Option<&str>,
+    _navigation: &ForumNavigationRoots,
 ) -> Result<PoolUpdate> {
+    Ok(collect_turn(previous, now, None, 0).await?.update)
+}
+
+pub(crate) struct Collection {
+    pub(crate) update: PoolUpdate,
+    pub(crate) next: usize,
+    pub(crate) interrupted: bool,
+}
+
+// A soft deadline stops new requests. Let the last bounded request return so
+// its shared-host retry deadline survives even when the pressure changes.
+pub(crate) async fn collect_turn(
+    previous: &PreviousPool,
+    now: i64,
+    gate: Option<PressureGate>,
+    start: usize,
+) -> Result<Collection> {
     ensure!(now >= 0, "invalid clock");
     let mut collector = Collector {
         requests: 0,
@@ -906,18 +661,9 @@ pub async fn collect_daily(
             .map(|x| (x.source, x.retry_at))
             .collect(),
         now,
-        forum_api_origin: forum_api_origin.and_then(parse_forum_origin),
-        navigation_roots: [
-            (Source::FbyLt1, navigation.fby_lt1.as_deref()),
-            (Source::Fby418, navigation.fby_418.as_deref()),
-        ]
-        .into_iter()
-        .filter_map(|(source, value)| {
-            value
-                .and_then(parse_navigation_url)
-                .map(|url| (source, url))
-        })
-        .collect(),
+        gate,
+        deadline: Instant::now() + Duration::from_secs(75),
+        interrupted: false,
         received_bytes: 0,
     };
     let mut old_first: HashMap<[u8; 20], i64> = HashMap::new();
@@ -927,19 +673,27 @@ pub async fn collect_daily(
             .and_modify(|x| *x = (*x).min(item.discovered_at))
             .or_insert(item.discovered_at);
     }
-    let mut all = Vec::new();
-    let mut states = Vec::new();
-    for source in SOURCES {
-        let mut result = if source.is_forum() {
-            if source == Source::Hjd {
-                Ok(ghost_samples(now))
-            } else {
-                Ok(Vec::new())
-            }
-        } else if source.is_index() {
-            forum(&mut collector, source, now).await
+    let mut all = ghost_samples(now);
+    let mut states = vec![PoolStatus {
+        source: Source::Hjd,
+        status: "ok".into(),
+        retry_at: 0,
+        error_category: None,
+    }];
+    let start = start % SOURCES.len();
+    let mut next = (start + 1) % SOURCES.len();
+    for offset in 0..SOURCES.len() {
+        let index = (start + offset) % SOURCES.len();
+        let source = SOURCES[index];
+        let mut result = if !collector.admitted().await {
+            Err(anyhow::anyhow!("source deferred"))
         } else {
-            official(&mut collector, source, now).await
+            next = (index + 1) % SOURCES.len();
+            if source.is_index() {
+                index_samples(&mut collector, source, now).await
+            } else {
+                official(&mut collector, source, now).await
+            }
         };
         if result.is_ok()
             && collector.retry_at.get(&source).copied().unwrap_or(0) > current_time(now)
@@ -976,10 +730,14 @@ pub async fn collect_daily(
     for state in &mut states {
         state.retry_at = collector.retry_at.get(&state.source).copied().unwrap_or(0);
     }
-    Ok(PoolUpdate {
-        samples: select_daily(all, &old_first),
-        sources: states,
-        collected_at: now,
+    Ok(Collection {
+        update: PoolUpdate {
+            samples: select_daily(all, &old_first),
+            sources: states,
+            collected_at: now,
+        },
+        next,
+        interrupted: collector.interrupted,
     })
 }
 
@@ -988,6 +746,8 @@ fn select_daily(all: Vec<SampleRecord>, old_first: &HashMap<[u8; 20], i64>) -> V
     for item in all {
         if item.source.is_forum() {
             forum.push(item);
+        } else if is_ghost_hash(&item.info_hash) {
+            continue;
         } else if item.source.is_index() {
             index.push(item);
         } else {
@@ -1052,17 +812,15 @@ mod tests {
         assert!(!is_official_torrent(Source::Debian, &valid));
     }
     #[test]
-    fn daily_boards_are_distinct_and_body_budget_is_global() {
-        let boards = choose_forum_boards();
-        assert_eq!(boards.iter().copied().collect::<HashSet<_>>().len(), 3);
-        assert!(boards.iter().all(|board| (1..=6).contains(board)));
+    fn body_budget_is_global() {
         let mut collector = Collector {
             requests: 0,
             last: HashMap::new(),
             retry_at: HashMap::new(),
             now: 0,
-            forum_api_origin: None,
-            navigation_roots: HashMap::new(),
+            gate: None,
+            interrupted: false,
+            deadline: Instant::now(),
             received_bytes: 0,
         };
         assert!(collector.account_bytes(MAX_COLLECTION_BYTES - 1).is_ok());
@@ -1070,114 +828,42 @@ mod tests {
         assert!(collector.account_bytes(1).is_err());
     }
     #[tokio::test]
-    async fn unconfigured_forum_sources_never_request_network() {
-        let mut c = Collector {
-            requests: 0,
-            last: HashMap::new(),
-            retry_at: HashMap::new(),
-            now: 0,
-            forum_api_origin: None,
-            navigation_roots: HashMap::new(),
-            received_bytes: 0,
-        };
-        for source in [Source::Hjd, Source::FbyLt1, Source::Fby418] {
-            let error = forum(&mut c, source, 0).await.unwrap_err();
-            assert_eq!(error.to_string(), "source_not_configured");
-        }
-        assert_eq!(c.requests, 0);
-    }
-    #[test]
-    fn navigation_config_limits_origin_path_and_redirects() {
-        let mut roots = HashMap::new();
-        let first = parse_navigation_url("https://example.invalid/board-a").unwrap();
-        let second = parse_navigation_url("https://example.invalid/board-b").unwrap();
-        roots.insert(Source::FbyLt1, first.clone());
-        roots.insert(Source::Fby418, second.clone());
-        assert!(navigation_allowed(&roots, Source::FbyLt1, &first));
-        assert!(navigation_allowed(&roots, Source::FbyLt1, &second));
-        assert!(navigation_allowed(
-            &roots,
-            Source::FbyLt1,
-            &Url::parse("https://example.invalid/robots.txt").unwrap()
+    async fn paused_turn_preserves_software_and_replaces_legacy_forum_data() {
+        let mut previous = PreviousPool::default();
+        let mut old = ghost_samples(1).remove(0);
+        old.source = Source::Fby418;
+        old.info_hash = [42; 20];
+        previous.samples.push(old);
+        previous
+            .samples
+            .push(hash_sample(Source::TpbAll, &"01".repeat(20), 1).unwrap());
+        previous.sources.push(PoolStatus {
+            source: Source::TpbAll,
+            status: "deferred".into(),
+            retry_at: i64::MAX,
+            error_category: None,
+        });
+        let gate = std::sync::Arc::new(tokio::sync::RwLock::new(
+            crate::scheduler::Pressure::Critical,
         ));
-        for target in [
-            "https://other.invalid/board-a",
-            "https://example.invalid/elsewhere",
-            "https://example.invalid/board-a?token=x",
-            "https://example.invalid/board-a#secret",
-        ] {
-            assert!(!navigation_allowed(
-                &roots,
-                Source::FbyLt1,
-                &Url::parse(target).unwrap()
-            ));
-        }
-        for value in [
-            "",
-            "http://example.invalid/board",
-            "https://user:password@example.invalid/board",
-            "https://127.0.0.1/board",
-            "https://example.invalid:8443/board",
-            "https://example.invalid/board?token=x",
-            "https://example.invalid/%2fboard",
-        ] {
-            assert!(parse_navigation_url(value).is_none());
-        }
-        assert!(!navigation_allowed(&HashMap::new(), Source::FbyLt1, &first));
-    }
-    #[test]
-    fn forum_api_origin_and_paths_are_strict() {
-        let base = parse_forum_origin("https://feed.example.org").unwrap();
-        assert!(forum_api_allowed(
-            &base,
-            &Url::parse("https://feed.example.org/torrent/getlist6?t=2&p=1").unwrap()
-        ));
-        for value in [
-            "https://user@feed.example.org",
-            "http://feed.example.org",
-            "https://feed.example.org/a",
-            "https://feed.example.org?token=x",
-            "https://127.0.0.1",
-            "https://feed.example.org:8443",
-        ] {
-            assert!(parse_forum_origin(value).is_none());
-        }
-        for value in [
-            "https://other.example.org/torrent/getlist1?t=2&p=1",
-            "https://feed.example.org/torrent/getlist7?t=2&p=1",
-            "https://feed.example.org/torrent/getlist1?t=2&p=3",
-            "https://feed.example.org/torrent/getlist1?t=2&p=1&token=secret",
-            "https://feed.example.org/torrent/getlist1?t=2&p=1&t=2",
-        ] {
-            assert!(!forum_api_allowed(&base, &Url::parse(value).unwrap()));
-        }
+        let turn = collect_turn(&previous, 5, Some(gate), 2).await.unwrap();
+        assert!(turn.interrupted);
+        assert_eq!(turn.update.samples.len(), GHOST_SAMPLE_COUNT + 1);
+        assert!(
+            turn.update
+                .samples
+                .iter()
+                .all(|s| !s.source.is_forum() || is_ghost_hash(&s.info_hash))
+        );
+        assert!(
+            turn.update
+                .sources
+                .iter()
+                .any(|s| s.source == Source::TpbAll && s.retry_at == i64::MAX)
+        );
+        assert!(SOURCES.iter().all(|s| !s.is_forum()));
     }
 
-    #[test]
-    fn forum_feed_rejects_mismatches_and_preserves_no_title_or_url() -> Result<()> {
-        let hash = "0123456789012345678901234567890123456789";
-        let good =
-            format!("magnet:?xt=urn:btih:{hash}&dn=private-title&tr=https%3A%2F%2Fexample.org");
-        let mismatch = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let duplicate = format!(
-            "magnet:?xt=urn:btih:{hash}&xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        );
-        let body = serde_json::to_vec(
-            &serde_json::json!({"listav":[{"tId":hash,"tLinkM":good,"title":"private-title"},{"tId":hash,"tLinkM":mismatch},{"tId":hash,"tLinkM":duplicate}],"pagecurrent":"1","pagetotal":2}),
-        )?;
-        let samples = parse_forum_feed(&body, 1, 123)?;
-        assert_eq!(samples.len(), 1);
-        assert_eq!(hex::encode(samples[0].info_hash), hash);
-        assert_eq!(samples[0].source, Source::Hjd);
-        assert_eq!(samples[0].name, "幽灵样本");
-        assert!(samples[0].geometry.is_none());
-        assert!(parse_forum_feed(&body, 2, 123).is_err());
-        let oversized = serde_json::to_vec(
-            &serde_json::json!({"listav":vec![serde_json::json!({});101],"pagecurrent":1,"pagetotal":1}),
-        )?;
-        assert!(parse_forum_feed(&oversized, 1, 123).is_err());
-        Ok(())
-    }
     #[test]
     fn robots_group_and_longest_rule() {
         assert!(robots_allow(b"", "/precompiled/data_top100_48h.json"));
